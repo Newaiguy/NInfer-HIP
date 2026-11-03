@@ -1,0 +1,2 @@
+@echo off
+powershell -NoProfile -Command "cd /d D:/ninfer-hip-migrate; set PYTHONIOENCODING=utf-8; python probe_rebuilt\compile_one.py \"ops/linear/linear.cpp\"; python probe_rebuilt\swap_lib.py \"ops/linear/linear.cpp\"; python probe_rebuilt\compile_one.py \"models/qwen3_5/program/prefill.cpp\"; python probe_rebuilt\swap_lib.py \"models/qwen3_5/program/prefill.cpp\"; Get-Process ninfer_mini_nordc -ErrorAction SilentlyContinue | Stop-Process -Force; $env:NINFER_NORDC=\"1\"; python probe_rebuilt\link_exe.py; "

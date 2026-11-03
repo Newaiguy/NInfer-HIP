@@ -1,0 +1,6 @@
+@echo off
+call "E:\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+set PATH=C:\Program Files\AMD\ROCm\7.2\bin;%PATH%
+set CUDA_LAUNCH_BLOCKING=1
+D:\ninfer-hip-migrate\build\ninfer_mini_nordc.exe "E:\ninfer-models\Ternary-Bonsai-2-27B-ninfer-v3.ninfer" x --ctx 512 --ids D:\ninfer-hip-migrate\build\ids_hello.txt --max-new 2 --no-graph
+echo EXIT=%ERRORLEVEL%

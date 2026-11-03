@@ -1,0 +1,10 @@
+import io
+p = r'D:\ninfer-hip-migrate\releases\ninfer-hip-0.1.0-pre-r5\docs\VALIDATION.md'
+t = io.open(p, encoding='utf-8').read()
+t = t.replace('# 验证记录（0.1.0-pre-r2）', '# 验证记录（0.1.0-pre-r5）').replace(
+    '引擎 `bin/ninfer_mini_nordc.exe`（193,521,152 B，' + chr(10) + 'sha256 `011EBBAC…674FB44`）',
+    '引擎 `bin/ninfer_mini_nordc.exe`（193,540,096 B，' + chr(10) + 'sha256 `47FC1719…F594C4`）')
+sec = "## 1b. pre-r5 全量回归（2026-11-01，本版发布口径，10 臂串行重跑）\n\n引擎 `bin/ninfer_mini_nordc.exe` = **193,540,096 B**，sha256\n`47FC171961BBA3295185E087A94D947228B76246A976794F696CCBEFB7F594C4`。\n相对 pre-r4 的唯一内核改动 = prefill attention 的 int4 K 协作反量化（见 PATCHLIST），\ndecode 路径不进该 kernel，故 decode 应与 pre-r4 持平 —— 实测确实持平 ±0.5%。\n\n| # | 语料 | prompt | --ctx | prefill t/s | decode t/s | 判定 |\n|---|---|---|---|---|---|---|\n| 1 | tasks_cp8km | 5,850 | 16384 | **861.4** | 35.68 | ✅ `7F3K9Q` |\n| 2 | tasks_zh_small | 29 | 2048 | 146.4 | 37.53 | ✅ 中文通顺（gen=47 触顶）|\n| 3 | tasks_long | 31,483 | 32768 | **662.7** | 31.59 | ✅ 技术摘要通顺 |\n| 4 | tasks_cp64km | 48,378 | 49152 | **555.7** | 30.19 | ✅ `7F3K9Q` |\n| 5 | tasks_cp64km | 48,378 | 65536 | **553.2** | 30.40 | ✅ `7F3K9Q` |\n| 6 | tasks_fw64k | 65,135 | 65536 | **479.2** | 27.96 | ✅ 数字列表 |\n| 7 | tasks_fw96k | 98,155 | 98304 | **377.0** | 24.73 | ✅ 数字列表 |\n| 8 | tasks_true128k | 126,306 | 131072 | **317.6** | 23.15 | ✅ **`K8M2Q9`** |\n| 9 | tasks_t3kL | 2,845 | 8192 | 791.4 | **79.15**（MTP dw2）| ✅ 1…63 |\n| 10 | tasks_cp32kL | 24,251 | 49152 | 712.4 | **64.95**（MTP dw2）| ✅ 数字列表 |\n\n**prefill 与 pre-r4 的对比（同一命令、同一语料）**：8K 848→861、32K 610→663、\n48K 505/510→556、64K(48K 提示) 505/506→553、65K 442→479、96K 346→377、126K 222/294→318。\n128K 那一档涨幅最大（+43% vs 发布矩阵的 221.7），因为该容量下 KV 池已在系统内存，\n原来 4 路 warp 冗余的 K 读全部压在 PCIe 上。\n\n**正确性等价性**：本次改动把 K 反量化从「每 warp 各算一遍」改成「每 CTA 算一遍进 smem」，\n公式与 bf16 舍入完全不变，故用 token 序列当门禁 —— 32K 的 `===IDS long===` 改前改后逐 token 相同，\n126,306 token 的 needle 改前改后都是 `K8M2Q9`。\n"
+t = t.replace('## 2. MTP 倍率', sec + chr(10) + '## 2. MTP 倍率')
+io.open(p, 'w', encoding='utf-8').write(t)
+print('OK', len(t))

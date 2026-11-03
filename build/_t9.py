@@ -1,0 +1,5 @@
+b=open(r'D:\ninfer-hip-migrate\publish\ninfer-hip\harness\launchers\chat.bat','rb').read()
+print('len',len(b),'CRLF',b.count(b'\r\n'),'LF',b.count(b'\n'),'has_chat',b.count(b'--chat'))
+i=b.find(b'--chat')
+print(repr(b[i-40:i+40]))
+print('nonascii',sum(1 for x in b if x>127))

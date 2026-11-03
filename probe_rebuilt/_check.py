@@ -1,0 +1,5 @@
+c = open("bench_gemv_wall.cu").read()
+print("has pipe kernel:", "gemv_v9_pipe_bench" in c)
+print("has pipe report:", "pipe (LDS overlap)" in c)
+print("has marker:", "static double bench_fn" in c)
+print("has noldsm report:", "noldsm (DRAM+ALU)" in c)

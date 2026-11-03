@@ -1,0 +1,45 @@
+# Root repo for the ninfer-hip migration workspace.
+# Default-deny: only source, docs and small tooling scripts are tracked.
+/*
+!/.gitignore
+!/ninfer/
+!/probe_rebuilt/
+!/build/
+!/HANDOFF*.md
+!/OPTIMIZATION-LOG.md
+!/MILESTONE*.md
+!/PORT_SPEC*.md
+!/_goal_calibration.md
+
+# --- ninfer source tree (its own .gitignore applies inside) ---
+/ninfer/**/__pycache__/
+/ninfer/**/*.pyc
+/ninfer/**/*.i64
+/ninfer/**/*.mp4
+*.bak_*/ 
+!/ninfer/**/*.bak_*
+
+# --- build: scripts only ---
+/build/*
+!/build/*.py
+!/build/*.bat
+!/build/*.json
+!/build/*.md
+
+# --- probe_rebuilt: scripts + notes only ---
+/probe_rebuilt/*
+!/probe_rebuilt/*.py
+!/probe_rebuilt/*.md
+!/probe_rebuilt/*.bat
+
+# --- misc large/derived artifacts anywhere ---
+*.bin
+*.gguf
+*.ninfer
+*.safetensors
+*.obj
+*.lib
+*.exe
+*.dll
+*.pdb
+*.i64

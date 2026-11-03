@@ -1,0 +1,11 @@
+import subprocess, time
+txt='1'+chr(13)+chr(10)+'你好'+chr(13)+chr(10)+'用三句话介绍一下 AMD RDNA4 的显存带宽特点'+chr(13)+chr(10)+'/stats'+chr(13)+chr(10)+'/exit'+chr(13)+chr(10)
+open(r'D:\ninfer-hip-migrate\build\_bat_in6.txt','w',encoding='utf-8',newline='').write(txt)
+f=open(r'D:\ninfer-hip-migrate\build\_bat_in6.txt','rb')
+t=time.time()
+r=subprocess.run(['cmd','/c',r'D:\ninfer-hip-migrate\build\chat_test.bat'],stdin=f,capture_output=True,timeout=900)
+f.close()
+out=r.stdout.decode('utf-8','replace')
+print('rc',r.returncode,'elapsed %.1f'%(time.time()-t))
+j=out.find('you >')
+print(out[j:j+2500] if j>=0 else out[-1200:])

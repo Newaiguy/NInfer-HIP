@@ -1,0 +1,1 @@
+{"description":"NInfer 引擎的 AMD RDNA4 (gfx1201) HIP 移植：RX 9070 XT 16GB 跑 Qwen3.8-27B GSQ IQ3_S，126K 上下文 decode 22.9 t/s，开 MTP 65K 上下文 41.6 t/s（decode 约为 llama.cpp 的 1.4x，开 MTP 约 2x）","homepage":"https://github.com/Newaiguy/NInfer-HIP/releases/tag/v0.1.0-pre-r2"}
