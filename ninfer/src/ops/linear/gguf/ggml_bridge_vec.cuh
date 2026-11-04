@@ -644,6 +644,12 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
             // up it multiplies the live range of acc[kRows][T] + the T activation slices and the
             // kernel stops hiding the weight loads behind the int8 dot products. Cap the unroll for
             // T > 1 so the register budget stays inside the occupancy the single-column path gets.
+#define NINFER_PRAGMA_(x) _Pragma(#x)
+#define NINFER_SLICE_UNROLL_(n) NINFER_PRAGMA_(unroll n)
+#define NINFER_SLICE_UNROLL(n) NINFER_SLICE_UNROLL_(n)
+#ifndef NINFER_SLICE_U2
+#define NINFER_SLICE_U2 2
+#endif
             if constexpr (T == 1 && kSlices <= 8) {
 // AMD port: fully unrolling the single-column slice loop doubles the T=1 vector
             // kernel's instruction count for every block type but IQ3_S and costs 6% of decode
@@ -651,7 +657,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
 #if defined(NINFER_SLICE_FULLUNROLL)
 #pragma unroll
 #else
-#pragma unroll 2
+                NINFER_SLICE_UNROLL(NINFER_SLICE_U2)
 #endif
                 for (int it = 0; it < kSlices; ++it) { slice(it); }
             } else if constexpr (T > 1) {

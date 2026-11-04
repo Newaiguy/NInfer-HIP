@@ -371,3 +371,15 @@ if constexpr (T == 1 && kSlices <= 8) {
 剩余：96K decode 24.56 vs old6 25.33（−3.0%）、96K prefill 370.6 vs 424.8（−12.7%）；8K 35.2-35.5 vs 35.72（−0.6~1.4%）。
 脚本：build/_t1delta.py、_qtypes.py、_sliceloop.py、_applyslice2.py。
 
+
+## exp-V（2026-11-04 20:45）unroll 扫描 + old6/当前 A/B（含 prefill 定位）
+- unroll 扫描（1K [step-t] 中位，2 次）：U=1 27.523/27.556、U=2 27.133/27.171、U=3 27.218/27.245、U=4 27.329/27.287 ⇒ **U=2 仍最优**，默认保持 2；已把 pragma 参数化成 `NINFER_SLICE_U2`（默认 2，`npm` 式 `_Pragma` 字符串化展开）。
+- A/B（同一台机、交替跑）：
+  | 臂 | old6 | 当前 | 差 |
+  |---|---|---|---|
+  | 8K decode | 35.58 | 35.27 | −0.9% |
+  | 96K decode | 25.26 / 25.24 | 24.91 / 25.14 | −1.2~2.8%（复测接近持平）|
+  | 96K prefill | 420.3 / 421.6 | 372.0 / 372.8 | **−11.7%** |
+- 注意力取证：obj14（`causal_attention_prompt_bf16_wmma_kernel` 两种 geometry，各 44 个符号）与 obj16（`causal_decode_t1_simt_partial_kernel` / wmma partial，56 个符号）的 **VGPR 与 smem（group_segment_fixed_size）逐符号完全相同**，指令数仅 +147（+1.4%）⇒ 注意力内核本身没有退化，**96K prefill 的 11.7% 不在注意力上**。
+- 结论：prefill 在 96K 是算力受限的量化 matmul（mul_mat_q / wmma 路径）主导，剩余大缺口在 prefill 的矩阵乘路径；decode 侧 8K 已到 old6 的 99.1%，96K 基本持平，MTP 已超过。
+
