@@ -342,3 +342,32 @@ T=1 差异行共 88 条，累计 +27,274 条指令。
 结论与下一步：真正的待查点是**本模型里还有哪些张量不是 IQ3_S**（尤其 lm_head / output 权重，通常是 Q6_K 或 IQ4_XS，且是 KS 动态的 K0 实例）；若 lm_head 落在 type14/type23 的 K0 实例上，它每 token 要读约 1.5 GB，2× 的指令膨胀足以吃掉 0.7-1 ms——正好对上「其余（lm_head+norm+采样）」桶 1.26→1.97 ms 的 +0.71。
 脚本：build/_symdelta.py（输出 build/_symdelta.json）、_t1delta.py、_normcmp.py、_findnorm.py。
 
+
+## exp-U（2026-11-04 20:10）**突破**：T=1 slice 循环展开 2（不再全展开）
+
+线索来源（exp-T）：逐符号指令数比对显示，除 IQ3_S 外所有量化类型的 T=1 GEMV 实例在当前源码里比 old6 胖 1.6-2.3×（type18 K5120 1570→3535、type23 K5120 2044→3948、type14 K0 649→1314），而 `NINFER_VECTOR_CHECK=1` 实测本模型 decode 每步走 94 次 vector_product，qtype 22(IQ3_S) 7 次、22 出现在 rows=5120/10240/17408，另有 13(Q2_K) rows=6144、20(IQ2_S) rows=17408 等——即模型是混合量化，这些"胖"实例确实在热路径上。
+
+改动（`ninfer/src/ops/linear/gguf/ggml_bridge_vec.cuh:647`）：
+```
+if constexpr (T == 1 && kSlices <= 8) {
+#if defined(NINFER_SLICE_FULLUNROLL)
+#pragma unroll
+#else
+#pragma unroll 2      // 新默认
+#endif
+    for (int it = 0; it < kSlices; ++it) { slice(it); }
+```
+即 T=1 且 kSlices<=8（KS=5120→5、6144→6）时，从全展开改为 `#pragma unroll 2`；KS>8（down 投影 17408→17）的既有 `unroll 2` 分支不变。
+
+实测（15 个 `ggml_vec_*.cu` 全部重编，`-DNINFER_VEC_DEBUG_OFF`，NINFER_NORDC=1 链接，exe 190,555,648 B）：
+- [step-t] 1K 中位：**26.953 / 27.093** ms，基线 28.82 ⇒ **−6.4%**（old6 = 27.00，已追平）
+- gate 8k：decode **35.50**（基线 33.35，+5.5%），prefill 940.0；复测 **35.17**（+4.6%）⇒ 稳定 35.2-35.5
+- gate mtp：decode **79.96**（基线 77.99，+2.6%）⇒ **超过 old6 的 78.50**
+- gate 96k：decode 24.56（与基线持平），prefill 370.6（−1.7%）
+- 全部 `GATE: PASS`（8k 的 needle 期望串 '22 37 18 42 24 48' 命中，说明数值正确性未被破坏）
+
+结论：**全展开在 T=1 小 kSlices 上是净损失**——多出来的 1.6-2.3× 指令把寄存器压力顶高、挤掉了隐藏权重装载的 ILP；限制到 2 次循环反而让访存与 dot 重叠。这一条就是追了多日的 1.8 ms（6.6%）的主要来源。
+
+剩余：96K decode 24.56 vs old6 25.33（−3.0%）、96K prefill 370.6 vs 424.8（−12.7%）；8K 35.2-35.5 vs 35.72（−0.6~1.4%）。
+脚本：build/_t1delta.py、_qtypes.py、_sliceloop.py、_applyslice2.py。
+
