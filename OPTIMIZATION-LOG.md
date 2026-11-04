@@ -302,3 +302,21 @@ n=750  wall=47.30 gen=749  (窗口内 22.3 s)
 
 下一步：在 --no-cuda-graph 下用 hipEvent 给自家二进制做分段计时（图捕获下 event 失效是上次失败的原因），把每步真实 kernel 分段耗时打出来，定位那 1.7 ms。
 
+
+## exp-S（2026-11-04 19:40）逐 launch 剖析 + rmsnorm -O3 否证
+
+方法：build/_amdprof2.py —— AMD_LOG_LEVEL=3 抓每次 hipLaunchKernel 的 (grid.x, block.x) 与 duration，按**发射顺序**把 old6 与当前一一配对（两边 13954 次，序号完全对齐），按 grid.x 聚合差值。12 步（tasks_long, ctx16384, max_new 12）。
+
+结果（12 步总计：old6 453.5 ms / cur 466.2 ms，差 12.8 ms ≈ 1.07 ms/步）：
+| grid.x | 次数 | old6 总 | cur 总 | 平均旧 | 平均新 | 差 |
+|---|---|---|---|---|---|---|
+| 20 | 3447 | 77.4 ms | 87.6 ms | 22.5 µs | 25.4 µs | +10.2 ms（79%）|
+| 12 | 208 | 14.2 | 16.6 | 68.3 | 79.9 | +2.4 |
+| 68 | 1522 | 33.2 | 35.5 | 21.8 | 23.3 | +2.4 |
+| 24 | 1232 | 178.4 | 179.5 | 144.8 | 145.7 | +1.1（0.6%）|
+| 424 | 174 | 4.2 | 4.7 | 24.3 | 27.1 | +0.5 |
+
+结论：**差距 79% 落在 grid.x=20 的高频小内核**（每 token 约 287 次发射，≈64 层×4.5，即 hidden=5120 / 256 线程 = 20 blocks 的 norm/逐元素类算子）；每 token 约 0.86 ms。而权重流式 GEMV（grid=24，单次 145 µs，合计 178 ms）两版只差 0.6%，与机器码等价的取证一致。
+
+exp-S2（否证）：把这族 kernel 的 3 个 TU（ops\launcher\rmsnorm.cu、ops\rmsnorm_rope\launch.cu、ops\launcher\rmsnorm_pack_tail.cu）用 -O3 重编（NINFER_EXTRA_DEFS="-O3"）→ 1K 中位 **28.841 / 28.896** vs 基线 28.82 ⇒ 中性，不是编译优化等级问题。已用默认 -O2 重编还原（exe 190,813,696 B）。
+
