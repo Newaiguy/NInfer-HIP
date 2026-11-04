@@ -192,3 +192,43 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
   - old6 的 IQ3_S vec object 比当前大 258 KB（1,512,768 vs 1,254,664 B），多出来的体积在 T>1 的未使用实例上。
 - 判定：**不能通过复制 old6 的 GEMV codegen 拿回 2 ms**；8K decode 的 GEMV 已经与 old6 等价，剩余缺口只能在非 MLP 侧（消融残差 0.86 ms）与调度/几何参数上找。
 - 回滚点：本实验无源码改动（仅 bin/反汇编中间产物在 build\ 下）。
+
+
+## exp-C：HIP API 全量 launch 轨迹取证（2026-11-04，新工具）
+- 假设：两版差别可能在 host 侧**内核选择/启动几何**（同名内核不同 grid/block），而不在 device 机器码——exp-B 已证明热内核机器码等价。
+- 方法（关键新工具，无需重编、对 old6 这类历史二进制也适用）：`$env:AMD_LOG_LEVEL='4'; $env:AMD_LOG_MASK='1'`，把 exe 的 **stdout** 重定向到文件（ROCm 7.2 的 HIP trace 打在 stdout，不是 stderr；PowerShell 重定向文件是 **UTF-16LE+BOM**，python 必须 `open(p,'rb').read().decode('utf-16')`）。
+- 轨迹格式：`hipLaunchKernel ( <host_stub_ptr>, {gx,gy,gz}, {bx,by,bz}, args, 0, stream )`；解析脚本 build\_trdiff2.py。
+- 语料：1K tasks_long，`--max-new 2`（轨迹仍 43 MB / 10813 条 launch）。
+- 结果：
+  - 两版**内核启动条数完全相同：10813 vs 10813** ⇒ 算子序列一致，不存在「多跑/少跑一个 kernel」。
+  - 几何差异只有**一个模式**：old6 `block=128` ⇒ 当前 `block=256`，且总线程数相等（old6 {512,128}=65536 vs 当前 {256,256}=65536）。即 old6 的 vec GEMV 家族是 **4 warps/CTA**，当前是 **8 warps/CTA**。
+  - 少数条目 grid 不成 2:1（如 old6 448 → 当前 160），说明还有别的启动器规则不同，待定位（同一轨迹法可逐条比对）。
+- 判定：算子序列、总并行度都一致，差别只在 CTA 粒度 ⇒ 直接引出下面三个实验。
+
+## exp-C1/C2/C3：CTA 粒度与 grid 上限（2026-11-04，全部否证）
+条件统一：1K tasks_long（gen=199 恒定，各 2 次）。基线 = 当前源码全量重建 exe **34.79 / 34.83 t/s**（clean 复测 34.81/34.84，噪声 <0.2%）；old6 = **37.27**。
+
+| 实验 | 改动 | 1K decode t/s | 判定 |
+|---|---|---|---|
+| C1 | `NINFER_VEC_NOCAP`：`blocks = groups`（取消 `min(groups, resident*SM)` 上限，8 warps） | 35.06 / 35.06 | +0.8%，未达 3% 门槛，否证 |
+| C2 | `-DNINFER_VEC_WARPS=4`（保留 grid 上限） | 34.72 / 34.70 | −0.3%，否证 |
+| C3 | 4 warps + NOCAP（与 old6 完全相同的 CTA 粒度与总线程数） | 34.95 / 34.92 | 中性，否证 |
+
+- **结论**：old6 的 128 线程 CTA 粒度**不是**它快 6.5% 的原因；把当前构建几何调成与 old6 一致（C3）仍只有 34.9，离 37.27 差 6%。
+- 回滚：`git checkout -- ninfer/src/ops/linear/gguf/ggml_bridge_vec.cuh`（ifdef 实验分支已删除，工作树干净），重编 `ops/linear/gguf/ggml_vec_iq3_s.cu` + swap + link 得 190,834,688 B exe，实测 34.81/34.84 = 基线，确认无污染。
+- 注意：C1 的 NOCAP 分支曾短暂写入源码；**源码里现在没有**，要复现须自行加回 `#if defined(NINFER_VEC_NOCAP)`。
+
+## 1K mixer 消融（2026-11-04，修正 8K 账本的比例结论）
+- 条件：tasks_long，gen=199，各 2 次，build\_mixabl.log。
+- full：old6 37.27（26.83 ms/step）vs 当前 34.79（28.74）⇒ 缺口 **1.91 ms**。
+- `NINFER_SKIP_MIXER=1`（`ninfer/src/models/qwen3_5/execution/text.cpp:2659-2666`）：old6 57.74（17.32）vs 当前 54.16（18.46）⇒ 缺口 1.14 ms；**mixer 本体** old6 9.51 ms vs 当前 10.28 ms（慢 0.77 ms / 8.1%）。
+- ⇒ 缺口**按工作量比例**分布在 mixer 与非 mixer 两侧，不是固定 host 开销；与 exp-C（序列一致、机器码一致）合起来，矛头指向**所有算子共同的下游因素**（内存布局 / membar / 时钟 / 描述符绑定），而不是某个 kernel。
+- `NINFER_SKIP_SSMOUT=1` 无效（gen=0，输出崩坏），不可作探针。
+
+## 已排除清单（2026-11-04 新增）
+- CUDA graph 开销：`--no-cuda-graph` 两版都不变（old6 36.69→36.76，当前 34.47→34.59）。
+- 启动配置差异：两版启动日志 54 行归一化后逐行一致。
+- arena 分配/页表：`NINFER_ALLOC_BW=1` 两版三块 arena 均 564-604 GB/s，无差异。
+- profiler：ROCm 7.2 目录下无 rocprof；图捕获下 cudaEvent 计时会崩在 `hipErrorCapturedEvent`，该路线不可用（text.cpp 改动已 revert）。
+- 墙钟法：`tasks_long.txt` / `tasks_long8k.txt` 可拉到 gen=199/599，但墙钟含 ~5 s 与 gen 无关的阶跃开销，**不能用于 A/B**；一律用 exe 自报 decode（同 n 下自洽）。
+
