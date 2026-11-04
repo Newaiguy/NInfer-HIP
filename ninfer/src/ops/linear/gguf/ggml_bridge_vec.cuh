@@ -550,7 +550,11 @@ constexpr int vec_step() {
 #if defined(NINFER_T2ROWS1)
     return Fused ? 1 : (T > 1 ? 1 : 4);
 #else
+#if defined(NINFER_T1ROWS1)
+    return Fused ? 1 : (T > 1 ? (T == 2 ? 2 : 1) : 1);
+#else
     return Fused ? 1 : (T > 1 ? (T == 2 ? 2 : 1) : 4);
+#endif
 #endif
 #endif
 #endif
