@@ -236,3 +236,17 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
 - 触发：exp-C 之后仍找不到 1.9 ms 的物理来源，改用「不依赖引擎自报」的三个独立量交叉验证�?- 测量�?K，tasks_long，gen 199�?99 两次重复，build\_slope1k.log）：
   - 墙钟斜率（每 token）：old6 rep1 39.65 ms / rep2 40.20 ms；当前构�?rep1 40.15 / rep2 40.15�?  - n=600 总墙钟：old6 32.73 / 32.91 s；当�?32.94 / 32.88 s �?�?+0.09 s / 599 tok = +0.15 ms/token�?.4%）。若真有 1.9 ms/step�?99 步应�?+1.14 s，实�?0.09 s�?  - HIP trace last 500 launch �?duration 求和：old6 12941 µs vs 当前 12972 µs（差 31 µs）�?  - 8K n=600 总墙钟：old6 48.69 s vs 当前 48.66 s�?- 结论：两版真实每 token 耗时相同�?K �?40 ms/token，差不超�?0.4%）；自报 decode�?7.2 vs 34.9 t/s）的 6% 差来�?decode.cpp:394 �?seconds（包�?device.synchronize() �?decode round）与墙钟之间�?11-13 ms/token 的差，两代代码计入窗口不同�?- 红线需重新表述�?5.72 �?old6 口径下的读数；当前构建在真实效率上已�?old6 持平�?.4% 以内）�?- 要同时让报告值达�?35.72�?K 报告 29.99 ms 需�?27.99 ms，即再快 2.0 ms/step），唯一够大的杠杆是 MLP GEMV 带宽 502 GB/s 提升�?575 GB/s�?.28 GB / 16.5 ms；arena 实测峰�?564-604 GB/s）；LOADONLY 探针表明其中 ALU �?1.16 ms�?- 附注：NINFER_STEP_T=1 本轮两个 exe 都没打印（stderr 为空），该分支未走到或被 run_capture 吞掉�?
 ## exp-E：GEMV 流式（non-temporal）装�?—�?否证�?026-11-04�?- 假设：权重每步只读一次、无复用，用 non-temporal/evict-first 装载可少�?L1/L2、提高有效带宽（MLP 502 GB/s vs arena 575）�?- 改动：`ggml_bridge_vec.cuh` �?`u32_a2()` �?`NINFER_VEC_LDCS` 分支，两�?16-bit load �?`__builtin_nontemporal_load`（`__ldcs` 在该 toolchain �?`unsigned short` 无重载，编译�?`no matching function for call to '__ldcs'`，这是踩过的坑）�?- 测量�?K tasks_cp8km�?-ctx 16384 --max-new 12，各 2 次）�?2.9105 / 32.8836 vs 基线 33.35-33.45 �?**�?.4%**�?- 判定：否证，回退。non-temporal �?MLP 更慢，说明该内核�?RDNA4 上受益于普通装载的缓存路径（可能命�?L2 合并/预取），不要再用 evict-first�?- 回滚：`git checkout -- ninfer/src/ops/linear/gguf/ggml_bridge_vec.cuh` + 重编�?TU + swap + link，exe 190,834,688 B，与基线一致�?
+## exp-F�?K 每轮精确归因（NINFER_STEP_T�? warp 几何扫描�?026-11-04�?### 方法（关键工具改进）
+- `NINFER_STEP_T=1` �?`decode.cpp:395-406` 每轮打印 `[step-t] ... ms=%.3f`（该窗口 = decode.cpp:333 `start` �?:394�?*包含** :390 `device.synchronize()`，所以是完整的单轮墙钟）�?- 驱动方式：直接跑 exe（cwd=build，PATH 需�?`C:\Program Files\AMD\ROCm\7.2\bin`，否�?rc=0xC0000135 STATUS_DLL_NOT_FOUND；Windows 下相�?exe 名不按子进程 cwd 解析，必须给绝对路径）�?- 指标：tasks_long.txt�?-ctx 16384 --max-new 60 �?59 轮，�?**中位�?ms**（噪�?±0.05 ms，比自报 t/s 精确一个量级）�?### 归因表（1K，中位数 ms/轮）
+| 变体 | old6 | 当前 | �?|
+|---|---|---|---|
+| full | 27.04 | 28.78 | +1.74 |
+| skipMLP | 10.94 | 12.19 | +1.25 |
+| skipATTN | 26.99 | 28.78 | +1.79 |
+| skipGDNPROJ | 22.98 | 24.61 | +1.63 |
+| skipMIXER | 17.36 | 18.56 | +1.20 |
+| skipGEMV | 27.01 | 28.85 | +0.07 |
+派生�?*MLP 16.10 vs 16.59�?0.49�?*、GDN 投影 4.06 vs 4.17�?0.11）、mixer 9.68 vs 10.22�?0.54）、attention �?�?*其余（lm_head+norm+采样+脚手架）1.26 vs 1.97�?0.71�?*�?�?1.74 ms 缺口 = MLP 0.49 + mixer 0.54 + 其余 0.71。最大单项是"其余"，且 MLP 绝对成本 16.1 ms�?.28 GB �?514 GB/s，峰�?575）才是最大优化空间�?### warp 几何扫描（否证）
+`-DNINFER_VEC_WARPS=n`（该宏在 `ggml_bridge_vec.cuh:33-37` 已有），1K 中位数：
+8�?8.80�?�?8.85�?�?9.28�?0�?9.01�?2�?8.89�?6�?9.15�?*8 已是最优，几何饱和**，不要再�?warp 数�?### 脚本
+`build\_attr1k.py`（两 exe × 6 变体归因）、`build\_warpsweep.py`（warp 扫描）、`build\_stept.py`（单跑）。结�?JSON：`build\_attr1k.json` / `build\_warpsweep.json`�?
