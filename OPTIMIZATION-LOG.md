@@ -160,3 +160,24 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
 - 实测确认：`build\old6.exe` 的 sha256 = **A563ED6F…5EAD8B** = `releases\ninfer-hip-0.1.0-pre-r6\bin\ninfer_mini_nordc.exe`，**就是已发布的 pre-r6 二进制**（193,540,096 B）。
 - 已把 `build\infer_mini_nordc.exe` 换回该二进制（生产件 = 已发布版）；今天从源码重建的、稍慢的那份另存为 `build\cand.exe`。
 - 含义：**发布的那份是快的（35.72/25.41/78.50），不用回退**；需要超越的是它。今后所有优化都以 old6 三格为基线做 A/B，只有三项都 ≥ 它才重新发布。
+
+
+## 2026-11-04 exp-A: vec TU 用 -O3 重编（否证）
+
+**假设**：old6 的 10-26 objs 可能来自 -O3 编译，而当前构建链固定 -O2（`probe_rebuilt/full_rebuild.py:54` 与 `probe_rebuilt/compile_one.py:28` 都是 -O2）。
+**改动**：单 TU `ops/linear/gguf/ggml_vec_iq3_s.cu` 用 `NINFER_EXTRA_DEFS="-DNINFER_VEC_DEBUG_OFF -O3"` 重编 → swap_lib → link，出 `build\O3IQ3.exe`（190,821,888 B，比 BASE2 多 8192 B，确认 obj 真变了）。
+**数字**（8K decode t/s，tasks_cp8km，ctx16384）：BASE2 33.4969 / O3IQ3 33.3559、33.3391。
+**判定**：否证。-O3 中性偏负，old6 的优势不是编译优化级别。**-O2 保持**。
+**回滚**：同 TU 用 -O2 重编 + swap_lib + link → `build\BASE3.exe`，实测 33.4564，与 BASE2（33.35-33.50）一致，库已还原。
+
+## 2026-11-04 消融账本（8K，tasks_cp8km，gen=6 单窗口）
+
+| 配置 | BASE3(=当前源码) | old6 | 差 |
+|---|---|---|---|
+| full step | 29.89 ms (33.46 t/s) | 28.09 ms (35.60 t/s) | 1.80 ms |
+| skip-MLP step | 13.26 ms (75.39 t/s) | 12.40 ms (80.67 t/s) | 0.86 ms |
+| ⇒ MLP 成本 | **16.63 ms**（8.28 GB ⇒ ~498 GB/s） | **15.69 ms**（~528 GB/s） | **0.94 ms** |
+| ⇒ 非 MLP 残差 | 13.26 ms | 12.40 ms | **0.86 ms** |
+
+**结论**：2.0 ms 缺口 ≈ 0.94 ms（MLP GEMV 带宽 498 vs 528 GB/s）+ 0.86 ms（rest：attention 投影 / GDN / lm_head / norm）。
+**下一步候选**：① MLP GEMV 找回 +6% 带宽；② 非 MLP 残差 0.86 ms 逐项消融（GDN skip 实测几乎无变化，说明该探针不生效，需换探针）。
