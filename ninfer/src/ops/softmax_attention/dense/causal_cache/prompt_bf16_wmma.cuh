@@ -463,59 +463,15 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
 #pragma unroll
             for (int i = 0; i < 8; ++i) { score[nt][i] = 0.0f; }
         }
-#ifndef NINFER_KINT4_PIPE
-#define NINFER_KINT4_PIPE 0
-#endif
-// AMD port (gfx1201): 1 = per-warp register dequant of the int4 K tile. Measured on a
-// 32K prompt: 759.1 t/s vs 706.6-713.3 for the per-CTA smem staging (and 740.5 for the
-// pre-r6 reference), because the smem round trip plus one CTA barrier per ki costs
-// ~38% more per key. Set to 0 to fall back to the staged path.
-#ifndef NINFER_KINT4_REGWARP
-#define NINFER_KINT4_REGWARP 1
-#endif
-        // AMD port: pipelined KInt4 staging. The scattered 4B code / 2B scale loads of
-        // slice ki+1 are issued before the WMMA contract of slice ki, so the global
-        // latency overlaps the math instead of stalling behind a second barrier.
-#if NINFER_KINT4_PIPE
-        auto kint4_fill = [&](int kix) {
-            const int key_local = tid >> 1;                  // 0..Bc-1
-            const int dhalf     = (tid & 1) * 8;             // low / high half of the 16
-            const int key_l     = k0 + key_local;
-            const int page_off  = key_l & kPagedKVPageMask;
-            const int key_page  = block_table[key_l >> kPagedKVPageShift];
-            const int d0        = kix * 16 + dhalf;
-            const std::int64_t code_off = kv_cache_int4_value_code_index<Geometry>(
-                key_page, kv_head, d0 >> 1, page_off);
-            const std::uint32_t codes4 = *reinterpret_cast<const std::uint32_t*>(
-                reinterpret_cast<const std::uint8_t*>(cache_k) + code_off);
-            const float ksf = __half2float(cache_k_scale[
-                kv_cache_int8_quant_scale_index<Geometry>(key_page, kv_head, d0 >> 6, page_off)]);
-            __nv_bfloat16* kts = kt + (kix & 1) * Bc * 16 + key_local * 16 + dhalf;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int nib = (codes4 >> (8 * (i >> 1) + 4 * ((d0 + i) & 1))) & 0x0fu;
-                kts[i] = __float2bfloat16_rn(static_cast<float>((nib ^ 8) - 8) * ksf);
-            }
-        };
-        if constexpr (KInt4) { kint4_fill(0); }
-#endif
 #pragma unroll 2
         for (int ki = 0; ki < QKKs; ++ki) {
-#if NINFER_KINT4_PIPE
-            // Still one barrier per ki, but it now only orders fill(ki) / consume(ki-1);
-            // fill(ki+1) below runs concurrently with this slice's WMMA contract.
-            if constexpr (KInt4 && !NINFER_KINT4_REGWARP) {
-                __syncthreads();
-                if (ki + 1 < QKKs) { kint4_fill(ki + 1); }
-            }
-#else
             // ---- KInt4: dequantize this k-slice of K once per CTA ------------------
             // Every warp needs the same B fragment, so dequantizing it per warp costs
             // 4x the nibble ALU and 4x the scattered 4B code / 2B scale loads (measured
             // at 18.7% + 6% of the whole prefill). One thread per (key, 8 dims) pair
             // dequantizes the tile into smem instead; the QK then reads 16B from smem.
             // Double buffered, so a single __syncthreads per ki orders write and read.
-            if constexpr (KInt4 && !NINFER_KINT4_REGWARP) {
+            if constexpr (KInt4) {
                 const int key_local = tid >> 1;                  // 0..Bc-1
                 const int dhalf     = (tid & 1) * 8;             // low / high half of the 16
                 const int key_l     = k0 + key_local;
@@ -537,7 +493,6 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                 }
                 __syncthreads();
             }
-#endif
             // A = Q: one 16B global load (token-major, d contiguous). For the fp16
             // WMMA the 8 bf16 halves are converted to fp16 in registers. KInt8 uses
             // the staged rotated-Q int8 codes raw (no dequant) and contracts them on
@@ -665,31 +620,6 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                     bw[1] = __uint_as_float(static_cast<unsigned>(ki4.y));
                     bw[2] = __uint_as_float(static_cast<unsigned>(ki4.z));
                     bw[3] = __uint_as_float(static_cast<unsigned>(ki4.w));
-                } else if constexpr (KInt4 && NINFER_KINT4_REGWARP) {
-                    // KInt4 (regwarp): dequantize this lane's 8 nibbles in registers, one
-                    // 4B code + one 2B G64 scale per lane, no CTA staging and no barrier.
-                    const int dk0       = ki * 16 + d_half;
-                    const int kwl       = nt * 16 + (lane & 15);
-                    const int kwl_abs   = k0 + kwl;
-                    const int kwl_page  = block_table[kwl_abs >> kPagedKVPageShift];
-                    const int kwl_off   = kwl_abs & kPagedKVPageMask;
-                    const std::int64_t code_off = kv_cache_int4_value_code_index<Geometry>(
-                        kwl_page, kv_head, dk0 >> 1, kwl_off);
-                    const std::uint32_t codes4 = *reinterpret_cast<const std::uint32_t*>(
-                        reinterpret_cast<const std::uint8_t*>(cache_k) + code_off);
-                    const float ksf = __half2float(cache_k_scale[
-                        kv_cache_int8_quant_scale_index<Geometry>(kwl_page, kv_head, dk0 >> 6,
-                                                                  kwl_off)]);
-                    alignas(16) __nv_bfloat16 hv[8];
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int nib = (codes4 >> (8 * (i >> 1) + 4 * (i & 1))) & 0x0fu;
-                        hv[i] = __float2bfloat16_rn(static_cast<float>((nib ^ 8) - 8) * ksf);
-                    }
-                    bw[0] = *reinterpret_cast<const unsigned*>(&hv[0]);
-                    bw[1] = *reinterpret_cast<const unsigned*>(&hv[2]);
-                    bw[2] = *reinterpret_cast<const unsigned*>(&hv[4]);
-                    bw[3] = *reinterpret_cast<const unsigned*>(&hv[6]);
                 } else if constexpr (KInt4) {
                     // KInt4: this k-slice was dequantized once per CTA into `kt` above
                     // (one thread per (key, 8 dims) pair), so the B fragment is a single
