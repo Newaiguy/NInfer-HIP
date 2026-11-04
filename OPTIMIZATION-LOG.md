@@ -320,3 +320,25 @@ n=750  wall=47.30 gen=749  (窗口内 22.3 s)
 
 exp-S2（否证）：把这族 kernel 的 3 个 TU（ops\launcher\rmsnorm.cu、ops\rmsnorm_rope\launch.cu、ops\launcher\rmsnorm_pack_tail.cu）用 -O3 重编（NINFER_EXTRA_DEFS="-O3"）→ 1K 中位 **28.841 / 28.896** vs 基线 28.82 ⇒ 中性，不是编译优化等级问题。已用默认 -O2 重编还原（exe 190,813,696 B）。
 
+
+## exp-T（2026-11-04 19:52）逐符号指令数差异：T=1 GEMV 在非 IQ3_S 类型上普遍变胖
+
+方法：build/_symdelta.py —— 对两版 .hip_fat 的 218 个 code object 逐对象 objdump，按符号统计指令数；只保留字节不同的 40 个对象（共 671 个符号有差异）。
+
+**关键发现**：T=1（decode 路径）的 vec GEMV 实例中，**除 IQ3_S（type21）外，几乎所有量化类型在当前构建里都变胖 1.6-2.3×**：
+| 对象 | 实例 | old6 | 当前 | 倍数 |
+|---|---|---|---|---|
+| 96 | type18(IQ3_XXS) T1 F0 K6144 | 1808 | 4128 | 2.28× |
+| 101 | type23(IQ4_XS) T1 F0 K6144 | 2386 | 4601 | 1.93× |
+| 95 | type17(IQ2_XS) T1 F0 K6144 | 1677 | 3833 | 2.29× |
+| 94 | type16(IQ2_XXS) T1 F0 K6144 | 1546 | 3585 | 2.32× |
+| 96 | type18 T1 F0 K5120 | 1570 | 3535 | 2.25× |
+| 101 | type23 T1 F0 K5120 | 2044 | 3948 | 1.93× |
+| 93 | type14(Q6_K) T1 F0 K0(dynamic) | 649 | 1314 | 2.02× |
+T=1 差异行共 88 条，累计 +27,274 条指令。
+
+而 **type21 = IQ3_S（本模型权重的主类型）的 T=1 实例逐条相同**（K5120: 3452→3453、F1K5120: 1517→1519、F0K17408: 1842→1843），所以 MLP / GDN 投影这条热路径的机器码没有退化——这与「grid=24 权重大内核两版只差 0.6%」互相印证。
+
+结论与下一步：真正的待查点是**本模型里还有哪些张量不是 IQ3_S**（尤其 lm_head / output 权重，通常是 Q6_K 或 IQ4_XS，且是 KS 动态的 K0 实例）；若 lm_head 落在 type14/type23 的 K0 实例上，它每 token 要读约 1.5 GB，2× 的指令膨胀足以吃掉 0.7-1 ms——正好对上「其余（lm_head+norm+采样）」桶 1.26→1.97 ms 的 +0.71。
+脚本：build/_symdelta.py（输出 build/_symdelta.json）、_t1delta.py、_normcmp.py、_findnorm.py。
+
