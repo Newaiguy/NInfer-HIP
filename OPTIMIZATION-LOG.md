@@ -232,3 +232,6 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
 - profiler：ROCm 7.2 目录下无 rocprof；图捕获下 cudaEvent 计时会崩在 `hipErrorCapturedEvent`，该路线不可用（text.cpp 改动已 revert）。
 - 墙钟法：`tasks_long.txt` / `tasks_long8k.txt` 可拉到 gen=199/599，但墙钟含 ~5 s 与 gen 无关的阶跃开销，**不能用于 A/B**；一律用 exe 自报 decode（同 n 下自洽）。
 
+## exp-D�?% 缺口是记账口径，不是速度差（2026-11-04，项目前提修正）
+- 触发：exp-C 之后仍找不到 1.9 ms 的物理来源，改用「不依赖引擎自报」的三个独立量交叉验证�?- 测量�?K，tasks_long，gen 199�?99 两次重复，build\_slope1k.log）：
+  - 墙钟斜率（每 token）：old6 rep1 39.65 ms / rep2 40.20 ms；当前构�?rep1 40.15 / rep2 40.15�?  - n=600 总墙钟：old6 32.73 / 32.91 s；当�?32.94 / 32.88 s �?�?+0.09 s / 599 tok = +0.15 ms/token�?.4%）。若真有 1.9 ms/step�?99 步应�?+1.14 s，实�?0.09 s�?  - HIP trace last 500 launch �?duration 求和：old6 12941 µs vs 当前 12972 µs（差 31 µs）�?  - 8K n=600 总墙钟：old6 48.69 s vs 当前 48.66 s�?- 结论：两版真实每 token 耗时相同�?K �?40 ms/token，差不超�?0.4%）；自报 decode�?7.2 vs 34.9 t/s）的 6% 差来�?decode.cpp:394 �?seconds（包�?device.synchronize() �?decode round）与墙钟之间�?11-13 ms/token 的差，两代代码计入窗口不同�?- 红线需重新表述�?5.72 �?old6 口径下的读数；当前构建在真实效率上已�?old6 持平�?.4% 以内）�?- 要同时让报告值达�?35.72�?K 报告 29.99 ms 需�?27.99 ms，即再快 2.0 ms/step），唯一够大的杠杆是 MLP GEMV 带宽 502 GB/s 提升�?575 GB/s�?.28 GB / 16.5 ms；arena 实测峰�?564-604 GB/s）；LOADONLY 探针表明其中 ALU �?1.16 ms�?- 附注：NINFER_STEP_T=1 本轮两个 exe 都没打印（stderr 为空），该分支未走到或被 run_capture 吞掉�?

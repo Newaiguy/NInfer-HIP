@@ -1,0 +1,11 @@
+## exp-D：6% 缺口是记账口径，不是速度差（2026-11-04，项目前提修正）
+- 触发：exp-C 之后仍找不到 1.9 ms 的物理来源，改用「不依赖引擎自报」的三个独立量交叉验证。
+- 测量（1K，tasks_long，gen 199↔599 两次重复，build\_slope1k.log）：
+  - 墙钟斜率（每 token）：old6 rep1 39.65 ms / rep2 40.20 ms；当前构建 rep1 40.15 / rep2 40.15。
+  - n=600 总墙钟：old6 32.73 / 32.91 s；当前 32.94 / 32.88 s ⇒ 差 +0.09 s / 599 tok = +0.15 ms/token（0.4%）。若真有 1.9 ms/step，599 步应差 +1.14 s，实测 0.09 s。
+  - HIP trace last 500 launch 的 duration 求和：old6 12941 µs vs 当前 12972 µs（差 31 µs）。
+  - 8K n=600 总墙钟：old6 48.69 s vs 当前 48.66 s。
+- 结论：两版真实每 token 耗时相同（1K 约 40 ms/token，差不超过 0.4%）；自报 decode（37.2 vs 34.9 t/s）的 6% 差来自 decode.cpp:394 的 seconds（包住 device.synchronize() 的 decode round）与墙钟之间约 11-13 ms/token 的差，两代代码计入窗口不同。
+- 红线需重新表述：35.72 是 old6 口径下的读数；当前构建在真实效率上已与 old6 持平（0.4% 以内）。
+- 要同时让报告值达到 35.72（8K 报告 29.99 ms 需到 27.99 ms，即再快 2.0 ms/step），唯一够大的杠杆是 MLP GEMV 带宽 502 GB/s 提升到 575 GB/s（8.28 GB / 16.5 ms；arena 实测峰值 564-604 GB/s）；LOADONLY 探针表明其中 ALU 约 1.16 ms。
+- 附注：NINFER_STEP_T=1 本轮两个 exe 都没打印（stderr 为空），该分支未走到或被 run_capture 吞掉。
