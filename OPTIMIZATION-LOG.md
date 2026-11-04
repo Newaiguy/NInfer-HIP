@@ -181,3 +181,14 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
 
 **结论**：2.0 ms 缺口 ≈ 0.94 ms（MLP GEMV 带宽 498 vs 528 GB/s）+ 0.86 ms（rest：attention 投影 / GDN / lm_head / norm）。
 **下一步候选**：① MLP GEMV 找回 +6% 带宽；② 非 MLP 残差 0.86 ms 逐项消融（GDN skip 实测几乎无变化，说明该探针不生效，需换探针）。
+
+## exp-B：old6 GPU 机器码取证（2026-11-04）
+- 假设：old6 比当前源码构建快 1.8 ms，来自某些 TU 的 codegen 差异，可从 old6.exe 提取机器码定位。
+- 方法：`llvm-objcopy --dump-section .hip_fat=... old6.exe / BASE3.exe` 取出 GPU 段（old6 184,244,896 B / BASE3 181,516,960 B），自写 parser 解析 clang offload bundle；该段实际是 **218 个 gfx1201 ELF code object 的拼接**（bundle descriptor 只覆盖第一块，不能用 bundler 直接 -unbundle）。逐个 object 二进制比对后再用 `llvm-objdump -d -t --arch-name=amdgcn` 对比符号与指令。
+- 结果：
+  - 218 个 object 中 **182 个逐字节相同，36 个不同**。
+  - IQ3_S（ggml_type=21）的 vec TU 里，8K decode 真正走的热内核 `kernel<ggml_type21,T=1,Fused=false,KS=5120>` 两边 **3453 vs 3454 条指令，仅 6 条 add/cmp 差异** ⇒ 该内核机器码等价，MLP 的 0.94 ms 差距不是它的 codegen 造成的。
+  - 机器码差异集中在：T=3..8 的 verify 实例 VGPR 分配（如 t7 KS5120：old6 137 vs 当前 110 个 VGPR）、GDN `recurrent_bf16_direct_kernel`、`causal_decode_t1_simt_partial`、`causal_attention_prompt_bf16_wmma`、`arena_read_sweep`、`speculative_prepare_verify_inputs` 等 object。
+  - old6 的 IQ3_S vec object 比当前大 258 KB（1,512,768 vs 1,254,664 B），多出来的体积在 T>1 的未使用实例上。
+- 判定：**不能通过复制 old6 的 GEMV codegen 拿回 2 ms**；8K decode 的 GEMV 已经与 old6 等价，剩余缺口只能在非 MLP 侧（消融残差 0.86 ms）与调度/几何参数上找。
+- 回滚点：本实验无源码改动（仅 bin/反汇编中间产物在 build\ 下）。
