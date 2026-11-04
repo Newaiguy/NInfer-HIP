@@ -268,3 +268,13 @@ ALU 抹掉（+1%）· u32 单宽 load（中性）· slice unroll 4（-1.5%）· 
   - F0K5120�?452 vs 3453 条（�?1 �?v_add_co_u32�?  - F1K5120�?517 vs 1519；F0K17408�?842 vs 1843；F0K6144�?883 vs 3885
   差异全部是循环边界比�?地址加的 1-2 条，**热内核机器码等价**。脚�?`build\_sashist.py` / `_sashist2.py` / `_symdiff.py`（后者按 218 �?code object 逐符号比对，42 �?object 有字节差异，�?T=1 GEMV 实例无差异；有差异的�?GDN recurrent、prompt wmma、T>1 verify 实例）�?- 结论：old6 �?1.78 ms 优势不在 GEMV 内核机器码，也不�?launch 数（34466 相同）、VGPR（相同）、配置（startup 日志逐行一致）�?*以当前内核结构已�?500 GB/s 的实际上限，调参与装载重构两个方向都关闭了�?*
 - 回滚：`git checkout -- ggml_bridge_vec.cuh`，默认配置重编恢复�?- 下一步唯一有量的线索：**GDN qkv/z 投影 4.70 ms �?1.7 GB = 362 GB/s**，比 MLP �?499 GB/s �?27%（同样的 vec 内核、同�?K=5120），若能拉到 500 GB/s 直接�?**1.0-1.3 ms**，这是全轮最大单点机会（`ops/wrapper/gdn_input_proj.cpp:1157` dispatch_single_parent_snapshot，GGUF qkv rows=10240 + z rows=6144）�?
+## exp-N: 鍘绘帀 __launch_bounds__锛堣缂栬瘧鍣ㄨ嚜鐢辩敤瀵勫瓨鍣級鈥斺€?涓€э紝涓嶉噰绾?
+鍋囪锛歚rows=4` 鏄?ILP 宄板€笺€乣rows=8` 鈭?.4% 鏄洜涓哄瘎瀛樺櫒鍘嬪姏锛岃鏄庡瘎瀛樺櫒/鍗犵敤鐜囦笌 ILP 鍦ㄦ墦骞炽€俙__launch_bounds__(kVecWarps*32)` 鍙粰涓婇檺娌＄粰 minBlocks锛屽幓鎺夊畠璁╃紪璇戝櫒鍙嚜鐢辩敤 VGPR 鍋氭洿娣辨祦姘淬€?
+瀹炵幇锛歚ggml_bridge_vec.cuh:566-571` 鍔?`NINFER_VEC_NOLB` 鏉′欢鍒嗘敮鍘绘帀 `__launch_bounds__`锛涘彧閲嶇紪 `ops\linear\gguf\ggml_vec_iq3_s.cu` + `-DNINFER_VEC_DEBUG_OFF`銆?
+瀹炴祴锛坄build\_expn.py`锛宍[step-t]` 涓綅鏁帮級锛?| 鑷?| 鍩虹嚎 | NOLB |
+|---|---|---|
+| 1K | 28.823-28.885 | 28.844 |
+| 8K | 30.03-30.11锛坉ecode 33.07-33.39锛?| 30.00锛坉ecode 33.32锛?|
+
+宸?+0.14% / +0.19%锛屽湪鍣０甯﹀唴锛堝熀绾胯嚜韬湪杩欐婕傜Щ 0.2-0.3%锛夈€傗噿 **涓嶉噰绾?*锛涘垎鏀繚鐣欙紙榛樿鍏抽棴锛夈€?
+鑷虫 vec GEMV 鐨勫彲璋冪淮搴﹀叏閮ㄦ壂瀹屼笖鍏ㄩ儴楗卞拰锛氬睍寮€搴︼紙2/4/8 鈫?4 宄帮級銆亀arp锛?/6/8/10/12/16 鈫?8 宄帮級銆佸垪鏁般€乴oad 鍚堝苟锛圦8B/鍗忎綔 smem/__ldcs锛夈€佸崰鐢ㄧ巼锛圠B 2/3/鏃?bound锛夈€佽娴侊紙1/2/4/8锛夈€侻LP 16.6 ms / 499 GB/s 鏄繖濂椼€?10B IQ3_S 鍧?+ 姣?lane 6 鏉＄獎 load銆嶇粨鏋勭殑纭《銆?

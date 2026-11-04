@@ -564,7 +564,11 @@ constexpr int vec_step() {
 // KS: the static K the slice loop unrolls over, or 0 for the runtime K. Fused: the weight is one
 // [gate; up] parent and each output row is silu(gate row) * up row.
 template <ggml_type type, int T, bool Fused, int KS>
+#if defined(NINFER_VEC_NOLB)
+__global__ void kernel(VecArgs p) {
+#else
 __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
+#endif
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
