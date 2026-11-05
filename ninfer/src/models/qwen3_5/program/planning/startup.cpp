@@ -22,6 +22,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/speculative_round.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
@@ -886,6 +887,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->device_reservation_bytes = checked_add(
         checked_add(impl->persistent.bytes, impl->workspace.capacity, "sequence memory plan"),
         impl->graph_allowance_bytes, "sequence graph allowance");
+    if (std::getenv("NINFER_PLAN_DUMP") != nullptr) {
+        std::fprintf(stderr,
+                     "[plan] capacity=%u pages=%u kv_capacity=%u chunk=%d persistent=%zu workspace=%zu "
+                     "graph=%zu total=%zu\n",
+                     impl->capacity, impl->main_page_groups, impl->kv_capacity,
+                     static_cast<int>(impl->prefill_chunk), impl->persistent.bytes,
+                     impl->workspace.capacity, impl->graph_allowance_bytes,
+                     impl->device_reservation_bytes);
+    }
     return impl;
 }
 

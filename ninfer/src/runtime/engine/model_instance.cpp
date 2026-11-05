@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -85,6 +86,9 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");
+    }
+    if (const char* env_chunk = std::getenv("NINFER_PREFILL_CHUNK")) {
+        options.prefill_chunk = static_cast<std::uint32_t>(std::strtoul(env_chunk, nullptr, 10));
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
