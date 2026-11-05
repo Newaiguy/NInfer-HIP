@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/kv_window.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/ffn.h"
@@ -2937,7 +2938,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
             ScopedPositions scoped_cache(active_cache_positions_, positions);
             ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
-            const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
+            // Resident window: visible counts address the compact KV slot space.
+    const auto visible = static_cast<std::uint32_t>(base_i + t0 + len) -
+                         g_ninfer_kv_window_base_tokens;
             const ops::CausalAttentionExecutionEnvelope chunk_envelope{visible, visible};
             ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, chunk_envelope);
 
@@ -3133,7 +3136,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                         Tensor next_token = io_.mtp->draft_tokens.slice(0, i, 1);
                         Tensor next_hidden =
                             work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
-                        const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
+                        const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i) -
+                            g_ninfer_kv_window_base_tokens;
                         const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible,
                                                                                 ar_visible};
                         mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position,

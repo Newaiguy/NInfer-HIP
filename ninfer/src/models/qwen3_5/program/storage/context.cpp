@@ -1,11 +1,14 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
+#include "models/qwen3_5/execution/kv_window.h"
 #include "core/device.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <span>
@@ -1436,7 +1439,33 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV materialization requested without an allocation");
     }
-    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, main_tokens, device.stream);
+    // Resident-window mode (Leg B): the Main KV address space holds only the newest pages. When the
+    // request outgrows it, slide the oldest pages out (zero-copy slot remap) and address the
+    // remainder in compact coordinates; RoPE positions stay absolute.
+    std::uint32_t compact_tokens = main_tokens;
+    static const bool resident_windowed = [] {
+        const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
+        return env != nullptr && env[0] != '\0';
+    }();
+    if (resident_windowed) {
+        const std::uint32_t target_pages =
+            (main_tokens + kPagedKVPageSize - 1U) / kPagedKVPageSize;
+        const std::uint32_t resident_pages = text_kv_addresses->entitlement(sequence.kv->text);
+        if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+            std::fprintf(stderr, "[win] main_tokens=%u target_pages=%u entitlement=%u frontier=%u\n",
+                         main_tokens, target_pages, resident_pages,
+                         text_kv_addresses->committed_frontier(sequence.kv->text));
+            std::fflush(stderr);
+        }
+        if (resident_pages != 0 && target_pages > resident_pages) {
+            text_kv_addresses->slide_prefix_pages(sequence.kv->text,
+                                                  target_pages - resident_pages, device.stream);
+            compact_tokens = main_tokens - text_kv_addresses->window_base_tokens(sequence.kv->text);
+        }
+        g_ninfer_kv_window_base_tokens =
+            text_kv_addresses->window_base_tokens(sequence.kv->text);
+    }
+    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, compact_tokens, device.stream);
     if (backend_tokens != 0) {
         backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend, backend_tokens,
                                                       device.stream);

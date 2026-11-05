@@ -2589,8 +2589,19 @@ bool ProgramImpl::isolated_request_feasible(const RequestBasePlan& base) const n
                value.host.state_slots <= limit.host.state_slots &&
                value.host.kv_bytes <= limit.host.kv_bytes;
     };
-    return fits(base.impl_->root_demand.physical_peak_additional, capacity) &&
-           fits(base.impl_->root_demand.final_added, capacity);
+    // Resident-window mode (Leg B): a request may outgrow the resident page pool -- the overflow is
+    // served by sliding the window -- so its page demand is bounded by the pool, not by its length.
+    static const bool resident_windowed = [] {
+        const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
+        return env != nullptr && env[0] != '\0';
+    }();
+    const auto clamp_window = [](detail::PhysicalResources value,
+                                 detail::PhysicalResources limit) noexcept {
+        if (resident_windowed) { value.device.main_kv_pages = limit.device.main_kv_pages; }
+        return value;
+    };
+    return fits(clamp_window(base.impl_->root_demand.physical_peak_additional, capacity), capacity) &&
+           fits(clamp_window(base.impl_->root_demand.final_added, capacity), capacity);
 }
 
 bool ProgramImpl::persistent_backfill_safe(
