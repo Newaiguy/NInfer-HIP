@@ -1521,6 +1521,16 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
         g_ninfer_kv_window_base_tokens  = window_base;
         main_frontier = main_tokens > window_base ? main_tokens - window_base : 0U;
     }
+    if (resident_windowed) {
+        // Decode appends one token per step, so the window has to advance here as well: prefill
+        // only slides at chunk boundaries, which never happen while generating.
+        ensure_kv_window(sequence, main_tokens);
+        main_frontier =
+            main_tokens > text_kv_addresses->window_base_tokens(sequence.kv->text)
+                ? main_tokens - text_kv_addresses->window_base_tokens(sequence.kv->text)
+                : 0U;
+        g_ninfer_kv_window_base_tokens = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    }
     text_kv_addresses->commit_frontier(sequence.kv->text, main_frontier);
     if (sequence.kv->backend) {
         backend_kv_addresses->commit_frontier(*sequence.kv->backend, backend_tokens);

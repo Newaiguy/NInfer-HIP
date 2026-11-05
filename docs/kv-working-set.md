@@ -95,3 +95,35 @@ Default path (no env var) is unchanged: 8K gate 35.42 / 936.6, GATE PASS.
 Lesson: `probe_rebuilt/compile_one.py` can fail while its wrapper still prints rc=0-ish tails;
 always grep the compile output for `error C`/`error:` before packing the lib, otherwise the
 link silently reuses the previous object and every measurement is a lie.
+
+## W2 implementation status (done)
+
+Pipeline now working end to end on `build/infer_mini_nordc.exe`:
+
+| piece | file | note |
+| --- | --- | --- |
+| window advance | `infer/src/models/qwen3_5/program/storage/context.cpp` `ProgramImpl::ensure_kv_window` | called at prefill chunk boundaries (`prefill.cpp:1091`) and inside `commit_sequence_kv` (decode steps) |
+| page slide | `infer/src/models/qwen3_5/program/storage/kv_store.h` `slide_prefix_pages` | drops the oldest pages, rewrites the row table, moves `window_base_tokens` |
+| compact coordinates | `infer/src/models/qwen3_5/execution/kv_window.h` `g_ninfer_kv_window_base_tokens` | `text.cpp` feeds `positions - base` to attention; RoPE keeps absolute positions |
+| capacity vs residency | `infer/src/models/qwen3_5/program/planning/startup.cpp` / `runtime/engine/model_instance.cpp` | `NINFER_RESIDENT_TOKENS` sets physical pages independently of `--ctx` |
+| admission | `planning/pressure.cpp`, `planning/request_plan.cpp` | window mode clamps page demands and entitlement to the resident pool |
+| graph | `runtime/engine/model_instance.cpp` `normalize_engine_options` | windowed sessions force `use_cuda_graph = false` |
+
+Measured (`--kv rk4v4-e8`, GATE PASS on the default path):
+
+| workload | resident | prefill t/s | decode t/s |
+| --- | --- | --- | --- |
+| 98,155 tok | full | 424 | 24.90 |
+| 98,155 tok | 32K | 571.6 | 29.15 |
+| 98,155 tok | 8K | 844.5 | 33.02 |
+| 151,743 tok | 128K | 326.6 | 21.97 |
+| 151,743 tok | 32K | 557.1 | 30.45 |
+
+Token IDs stay identical to the full-context baseline whenever the resident window covers the
+whole prompt, and a decode-time slide was verified in isolation
+(`[win] slide -> base=64 (abs_end=2881)` during a 62-token MTP generation, no error, 75.99 vs
+77.2 t/s unwindowed).
+
+Remaining (not started): W3 page-level D2H/H2D archive so evicted pages can be recalled,
+W4 Mean-K retrieval + graph propagation, W5 CLI flag (`--resident-tokens`) and a dual-gate
+(quality + speed) harness. Right now an evicted block is simply gone from the attention range.
