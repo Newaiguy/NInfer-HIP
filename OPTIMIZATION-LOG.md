@@ -471,3 +471,22 @@ barrier-ON cost -- if it drops below the staged path, the barrier was never the 
   running 5.7x slow. Verified: 262144 rejected, 163840 = 873.4 prefill / 35.12 decode, 8K arm unchanged
   (947.3 prefill / 35.05 decode, gate tokens identical). The hint is a linear scaling and reads ~9% high
   (real ceiling today: 173120).
+
+## 2026-11-05 Leg B / W2 交付：常驻窗口（sink + 尾部窗口）+ 质量实测
+
+机制（commit 992919a / fc52834 / 443ac03 / 2f4937b / d797df7 / 2eb08d0）：
+- `NINFER_RESIDENT_TOKENS=N` 把逻辑容量（`--ctx`）与物理常驻页解耦；滑窗在 chunk 提交边界执行（`ProgramImpl::ensure_kv_window`），页表整行重发布，零拷贝。
+- `NINFER_SINK_TOKENS=S` 保留最老 S 个 token（系统提示/任务说明）不被滑掉；sink + 尾部窗口共用同一页预算。
+- 注意力喂压缩位置（`positions - shift`），RoPE 仍用绝对位置；窗口模式下强制关掉 CUDA graph（捕获期 base=0 会把分支烘死）。
+
+默认路径回归（build/_gate.py，TOL 0.03）：8k 35.71 / 931.0、96k 25.00 / 421.0、mtp 80.16 / 845.6，GATE: PASS。
+
+质量实测（Qwen3.8-27B，tasks_needle.txt：开头 1 条口令备忘 + 96K 正文 + 结尾提问，prompt=98215）：
+| 配置 | 常驻 | prefill t/s | decode t/s | 回答 token 串 |
+|---|---|---|---|---|
+| 全上下文 | 131072 | 422.8 | 24.06 | 45 669 24312 10846 8006 5434 12 19 19 22 16 248046 |
+| sink 2048 + 尾部 8192 | 10240 | 804.4 | **33.18** | 与上一行**逐 token 相同** |
+| 仅尾部 8192（无 sink） | 10240 | 805.6 | 33.37 | 99143 96483 96622 95726 97374 106309 95761 4960（无关内容） |
+⇒ 头部指令在全上下文与 10K 窗口下输出一致，decode 快 37.9%；去掉 sink 即丢失。
+
+负向对照（口令埋在正文正中 ~49K 处，窗口 10K）：输出退化为重复模式（16 11 220 17 11 220 ...），口令丢失。这正是 kvmem retrieval 要解决的问题，也是 W3/W4 的目标。
