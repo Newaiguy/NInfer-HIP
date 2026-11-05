@@ -1535,29 +1535,31 @@ public:
     // discarded prefix is recorded in window_base_tokens for position bookkeeping. No KV data
     // moves: only the slot -> physical-page mapping changes.
     void slide_prefix_pages(KVAddressSpaceHandle handle, std::uint32_t drop_pages,
-                            cudaStream_t stream = nullptr) {
+                            cudaStream_t stream = nullptr, std::uint32_t keep_prefix_pages = 0) {
         Address& address = require_active(handle);
         if (drop_pages == 0) { return; }
-        if (drop_pages > address.page_count) {
+        if (static_cast<std::uint64_t>(drop_pages) + keep_prefix_pages > address.page_count) {
             throw std::invalid_argument("KV window slide exceeds mapped pages");
         }
         const std::uint32_t page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
-        if (static_cast<std::uint64_t>(drop_pages) * page_size >
+        if (static_cast<std::uint64_t>(drop_pages + keep_prefix_pages) * page_size >
             static_cast<std::uint64_t>(address.committed_frontier)) {
             throw std::invalid_argument("KV window slide exceeds the committed frontier");
         }
-        for (std::uint32_t page = 0; page < drop_pages; ++page) {
+        for (std::uint32_t page = keep_prefix_pages; page < keep_prefix_pages + drop_pages; ++page) {
             if (!pages_->can_dematerialize(membership(address, page))) {
                 throw std::logic_error("KV window slide would partially release a protected page");
             }
         }
-        for (std::uint32_t page = 0; page < drop_pages; ++page) {
+        for (std::uint32_t page = keep_prefix_pages; page < keep_prefix_pages + drop_pages; ++page) {
             const LogicalKVPageHandle released = membership(address, page);
             pages_->release_active_reference(released);
             pages_->dematerialize(released, address.reservation);
         }
+        // The surviving pages keep their relative order: the retained prefix, then the tail. The
+        // row is republished in that order so compact indices stay contiguous.
         const std::uint32_t remain = address.page_count - drop_pages;
-        for (std::uint32_t page = 0; page < remain; ++page) {
+        for (std::uint32_t page = keep_prefix_pages; page < remain; ++page) {
             membership(address, page) = membership(address, page + drop_pages);
         }
         for (std::uint32_t page = remain; page < address.page_count; ++page) {

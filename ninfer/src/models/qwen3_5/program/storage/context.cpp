@@ -1431,6 +1431,19 @@ void ProgramImpl::unbind_sequence_kv(SequenceState& sequence) noexcept {
     } catch (...) {}
 }
 
+namespace {
+// Leg B windows can pin a leading "sink" range (system prompt / task statement) that survives
+// every slide, like the sink blocks in kvmem. Pages are the unit, so the value is rounded down.
+std::uint32_t kv_window_sink_tokens() {
+    static const std::uint32_t value = [] {
+        const char* env          = std::getenv("NINFER_SINK_TOKENS");
+        const unsigned long raw  = env != nullptr ? std::strtoul(env, nullptr, 10) : 0UL;
+        return static_cast<std::uint32_t>(raw / kPagedKVPageSize * kPagedKVPageSize);
+    }();
+    return value;
+}
+}  // namespace
+
 void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                             std::uint32_t backend_tokens) {
     if (!sequence.kv || main_tokens > capacity || backend_tokens > capacity) {
@@ -1449,15 +1462,20 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     }();
     if (resident_windowed) {
         const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
-        g_ninfer_kv_window_base_tokens  = window_base;
         const std::uint32_t resident_pages = text_kv_addresses->entitlement(sequence.kv->text);
+        const std::uint32_t sink_tokens =
+            std::min(kv_window_sink_tokens(), resident_pages * static_cast<std::uint32_t>(kPagedKVPageSize));
+        // Absolute -> compact: the retained sink occupies the low slots, so the tail shift is the
+        // window base minus the sink that is still mapped in front of it.
+        const std::uint32_t shift = window_base == 0 ? 0U : window_base - sink_tokens;
+        g_ninfer_kv_window_base_tokens = shift;
         const std::uint32_t window_tokens  = resident_pages * kPagedKVPageSize;
-        compact_tokens = main_tokens > window_base ? main_tokens - window_base : 0U;
+        compact_tokens = main_tokens > shift ? main_tokens - shift : 0U;
         if (window_tokens != 0 && compact_tokens > window_tokens) { compact_tokens = window_tokens; }
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
             std::fprintf(stderr,
-                         "[win] main=%u window_base=%u window_tokens=%u compact=%u frontier=%u\n",
-                         main_tokens, window_base, window_tokens, compact_tokens,
+                         "[win] main=%u window_base=%u shift=%u sink=%u compact=%u frontier=%u\n",
+                         main_tokens, window_base, shift, sink_tokens, compact_tokens,
                          text_kv_addresses->committed_frontier(sequence.kv->text));
             std::fflush(stderr);
         }
@@ -1480,14 +1498,25 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
                    : 0U;
     }();
     if (window_tokens == 0 || absolute_end <= window_tokens) { return; }
+    // The sink pages are pinned beyond the moving window, so the tail gets what is left of the
+    // resident pool: sink + tail must fit in the same page budget.
+    const std::uint32_t sink_tokens = std::min<std::uint32_t>(
+        kv_window_sink_tokens(),
+        text_kv_addresses->entitlement(sequence.kv->text) * static_cast<std::uint32_t>(kPagedKVPageSize));
+    const std::uint32_t tail_tokens =
+        window_tokens > sink_tokens ? window_tokens - sink_tokens : window_tokens;
     // Round the base UP to a page boundary: the resident span must never exceed window_tokens.
-    const std::uint32_t needed  = absolute_end - window_tokens;
+    const std::uint32_t needed  = absolute_end - tail_tokens;
     const std::uint32_t desired_base =
         ((needed + kPagedKVPageSize - 1U) / kPagedKVPageSize) * kPagedKVPageSize;
     const std::uint32_t current_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
     if (desired_base > current_base) {
+        const std::uint32_t sink_pages = std::min<std::uint32_t>(
+            kv_window_sink_tokens() / kPagedKVPageSize,
+            text_kv_addresses->entitlement(sequence.kv->text));
         text_kv_addresses->slide_prefix_pages(
-            sequence.kv->text, (desired_base - current_base) / kPagedKVPageSize, device.stream);
+            sequence.kv->text, (desired_base - current_base) / kPagedKVPageSize, device.stream,
+            sink_pages);
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
             std::fprintf(stderr, "[win] slide -> base=%u (abs_end=%u) frontier=%u\n",
                          text_kv_addresses->window_base_tokens(sequence.kv->text), absolute_end,
@@ -1495,12 +1524,16 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
             std::fflush(stderr);
         }
     }
-    const std::uint32_t base_now    = text_kv_addresses->window_base_tokens(sequence.kv->text);
-    g_ninfer_kv_window_base_tokens  = base_now;
+    const std::uint32_t base_now = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    const std::uint32_t sink_now = std::min(
+        kv_window_sink_tokens(),
+        text_kv_addresses->entitlement(sequence.kv->text) * static_cast<std::uint32_t>(kPagedKVPageSize));
+    const std::uint32_t shift    = base_now == 0 ? 0U : base_now - sink_now;
+    g_ninfer_kv_window_base_tokens = shift;
     // Re-grow the mapping to the window edge: a slide shrinks page_count, and the pool still owns
     // the freed pages, so the next chunk can materialize them again.
-    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, absolute_end - base_now,
-                                               device.stream);
+    text_kv_addresses->ensure_mapped_to_tokens(
+        sequence.kv->text, absolute_end > shift ? absolute_end - shift : 0U, device.stream);
 }
 
 void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
@@ -1517,19 +1550,12 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
         return env != nullptr && env[0] != '\0';
     }();
     if (resident_windowed) {
-        const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
-        g_ninfer_kv_window_base_tokens  = window_base;
-        main_frontier = main_tokens > window_base ? main_tokens - window_base : 0U;
-    }
-    if (resident_windowed) {
         // Decode appends one token per step, so the window has to advance here as well: prefill
         // only slides at chunk boundaries, which never happen while generating.
         ensure_kv_window(sequence, main_tokens);
-        main_frontier =
-            main_tokens > text_kv_addresses->window_base_tokens(sequence.kv->text)
-                ? main_tokens - text_kv_addresses->window_base_tokens(sequence.kv->text)
-                : 0U;
-        g_ninfer_kv_window_base_tokens = text_kv_addresses->window_base_tokens(sequence.kv->text);
+        main_frontier = main_tokens > g_ninfer_kv_window_base_tokens
+                            ? main_tokens - g_ninfer_kv_window_base_tokens
+                            : 0U;
     }
     text_kv_addresses->commit_frontier(sequence.kv->text, main_frontier);
     if (sequence.kv->backend) {
@@ -1553,11 +1579,16 @@ void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_t
     }();
     if (windowed_trim) {
         const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
-        g_ninfer_kv_window_base_tokens  = window_base;
-        main_trim = main_tokens > window_base ? main_tokens - window_base : 0U;
+        const std::uint32_t sink_now =
+            std::min(kv_window_sink_tokens(),
+                     text_kv_addresses->entitlement(sequence.kv->text) *
+                         static_cast<std::uint32_t>(kPagedKVPageSize));
+        const std::uint32_t shift = window_base == 0 ? 0U : window_base - sink_now;
+        g_ninfer_kv_window_base_tokens = shift;
+        main_trim = main_tokens > shift ? main_tokens - shift : 0U;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
-            std::fprintf(stderr, "[win] trim main=%u window_base=%u -> compact=%u\n", main_tokens,
-                         window_base, main_trim);
+            std::fprintf(stderr, "[win] trim main=%u window_base=%u shift=%u -> compact=%u\n",
+                         main_tokens, window_base, shift, main_trim);
             std::fflush(stderr);
         }
     }
