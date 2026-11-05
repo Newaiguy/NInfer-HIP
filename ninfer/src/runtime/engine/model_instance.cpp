@@ -116,6 +116,13 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 
     ContextCacheOptions& cache      = options.context_cache;
     const std::uint32_t concurrency = options.max_concurrency;
+    if (const char* env_host = std::getenv("NINFER_HOST_KV_MIB")) {
+        const unsigned long mib = std::strtoul(env_host, nullptr, 10);
+        if (mib != 0) {
+            cache.enabled                = true;
+            cache.host_kv_capacity_bytes = static_cast<std::size_t>(mib) << 20;
+        }
+    }
     if (!cache.enabled) {
         if ((cache.device_state_slots && *cache.device_state_slots != 0) ||
             (cache.max_private_continuations && *cache.max_private_continuations != concurrency) ||
