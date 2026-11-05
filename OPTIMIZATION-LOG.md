@@ -431,3 +431,12 @@ barrier-ON cost -- if it drops below the staged path, the barrier was never the 
 - 归属：MLP 16.29 + GDN 4.30 + lm_head ~1.7 + attn+投影 ~3.0 ≈ 25.3 ms，剩余 ~3 ms 为 sample/launch 空隙。**没有 4.5 ms 黑洞**，之前是尺子坏了。
 - 结论：decode 57% 在 MLP 且已跑到 508/575，剩下的单位收益都在 1-2 ms 量级。
 
+
+## 2026-11-05 深夜2  attention 实测：远未带宽饱和（5 倍余量）
+- 8K：NINFER_ATTN_FAKE=1 时 decode 36.95 t/s vs base 35.04 ⇒ **全注意力计算 1.47 ms**。
+- 96K（tasks_fw96k, ctx=131072, max_new=8）：ATTN_FAKE 37.65 t/s vs base 24.65 ⇒ **全注意力 14.01 ms/token，占 96K decode 的 34.5%**（40.57 ms 总）。
+- 模型几何（.ninfer manifest）：num_attention_heads=24, num_key_value_heads=4, head_dim=256, hidden=5120, layers=64, vocab=248320, tie_word_embeddings=false。KV 每 token 每 full-attn 层 = 4*256*2(K,V) int4 = 1024 B。
+- 按 full-attn 16 层估：96K 需读 96K*16*1024 B = 1.57 GB，14.01 ms ⇒ **112 GB/s**；8K 需 134 MB，1.47 ms ⇒ **91 GB/s**。两个长度效率几乎相同 ⇒ **不是带宽瓶颈，是每 key 固定成本（延迟/ALU）**，而 MLP/GDN 都跑在 500 GB/s 量级。⇒ attention 有 4-5 倍理论余量。
+- 若 attention 打到带宽上限：96K decode 40.57 -> ~29.8 ms = 33.5 t/s（+36%），LONG CTX 差异也随之消失。
+- splits 现状：small_t.cuh:82-93，window>16390 时 target=480 keys/split，96K -> 200 splits（上限 SmallTMaximumSplits=256 未触顶）。若怀疑 latency-bound，第一步是把 target 降到 240 撞满 256（+28% 并行度），第二步才需要抬高上限（受 partials 缓冲约束）。
+
