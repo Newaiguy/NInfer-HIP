@@ -1439,31 +1439,28 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV materialization requested without an allocation");
     }
-    // Resident-window mode (Leg B): the Main KV address space holds only the newest pages. When the
-    // request outgrows it, slide the oldest pages out (zero-copy slot remap) and address the
-    // remainder in compact coordinates; RoPE positions stay absolute.
+    // Resident-window mode (Leg B): the Main KV address space holds only the newest pages, so the
+    // execution path addresses it in COMPACT coordinates (absolute position minus the window base);
+    // RoPE positions stay absolute. Sliding itself happens at chunk boundaries in ensure_kv_window().
     std::uint32_t compact_tokens = main_tokens;
     static const bool resident_windowed = [] {
         const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
         return env != nullptr && env[0] != '\0';
     }();
     if (resident_windowed) {
-        const std::uint32_t target_pages =
-            (main_tokens + kPagedKVPageSize - 1U) / kPagedKVPageSize;
+        const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
+        g_ninfer_kv_window_base_tokens  = window_base;
         const std::uint32_t resident_pages = text_kv_addresses->entitlement(sequence.kv->text);
+        const std::uint32_t window_tokens  = resident_pages * kPagedKVPageSize;
+        compact_tokens = main_tokens > window_base ? main_tokens - window_base : 0U;
+        if (window_tokens != 0 && compact_tokens > window_tokens) { compact_tokens = window_tokens; }
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
-            std::fprintf(stderr, "[win] main_tokens=%u target_pages=%u entitlement=%u frontier=%u\n",
-                         main_tokens, target_pages, resident_pages,
+            std::fprintf(stderr,
+                         "[win] main=%u window_base=%u window_tokens=%u compact=%u frontier=%u\n",
+                         main_tokens, window_base, window_tokens, compact_tokens,
                          text_kv_addresses->committed_frontier(sequence.kv->text));
             std::fflush(stderr);
         }
-        if (resident_pages != 0 && target_pages > resident_pages) {
-            text_kv_addresses->slide_prefix_pages(sequence.kv->text,
-                                                  target_pages - resident_pages, device.stream);
-            compact_tokens = main_tokens - text_kv_addresses->window_base_tokens(sequence.kv->text);
-        }
-        g_ninfer_kv_window_base_tokens =
-            text_kv_addresses->window_base_tokens(sequence.kv->text);
     }
     text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, compact_tokens, device.stream);
     if (backend_tokens != 0) {
@@ -1472,13 +1469,59 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     }
 }
 
+// Resident-window mode (Leg B): keep the newest absolute token range resident. Called at a chunk
+// boundary, before new KV rows are appended, so the freed slots can be reused immediately.
+void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolute_end) {
+    if (!sequence.kv) { return; }
+    static const std::uint32_t window_tokens = [] {
+        const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
+        return env != nullptr && env[0] != '\0'
+                   ? static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10))
+                   : 0U;
+    }();
+    if (window_tokens == 0 || absolute_end <= window_tokens) { return; }
+    // Round the base UP to a page boundary: the resident span must never exceed window_tokens.
+    const std::uint32_t needed  = absolute_end - window_tokens;
+    const std::uint32_t desired_base =
+        ((needed + kPagedKVPageSize - 1U) / kPagedKVPageSize) * kPagedKVPageSize;
+    const std::uint32_t current_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    if (desired_base > current_base) {
+        text_kv_addresses->slide_prefix_pages(
+            sequence.kv->text, (desired_base - current_base) / kPagedKVPageSize, device.stream);
+        if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+            std::fprintf(stderr, "[win] slide -> base=%u (abs_end=%u) frontier=%u\n",
+                         text_kv_addresses->window_base_tokens(sequence.kv->text), absolute_end,
+                         text_kv_addresses->committed_frontier(sequence.kv->text));
+            std::fflush(stderr);
+        }
+    }
+    const std::uint32_t base_now    = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    g_ninfer_kv_window_base_tokens  = base_now;
+    // Re-grow the mapping to the window edge: a slide shrinks page_count, and the pool still owns
+    // the freed pages, so the next chunk can materialize them again.
+    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, absolute_end - base_now,
+                                               device.stream);
+}
+
 void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                                      std::uint32_t backend_tokens) {
     if (!sequence.kv || main_tokens > capacity || backend_tokens > capacity ||
         (backend_tokens != 0 && !sequence.kv->backend)) {
         throw std::logic_error("KV commit request is outside the sequence bundle");
     }
-    text_kv_addresses->commit_frontier(sequence.kv->text, main_tokens);
+    // Resident-window mode: the address space is addressed in compact coordinates, so the committed
+    // frontier must be expressed relative to the window base (absolute positions stay untouched).
+    std::uint32_t main_frontier = main_tokens;
+    static const bool resident_windowed = [] {
+        const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
+        return env != nullptr && env[0] != '\0';
+    }();
+    if (resident_windowed) {
+        const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
+        g_ninfer_kv_window_base_tokens  = window_base;
+        main_frontier = main_tokens > window_base ? main_tokens - window_base : 0U;
+    }
+    text_kv_addresses->commit_frontier(sequence.kv->text, main_frontier);
     if (sequence.kv->backend) {
         backend_kv_addresses->commit_frontier(*sequence.kv->backend, backend_tokens);
     }
@@ -1492,7 +1535,23 @@ void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_t
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV trim requested without an allocation");
     }
-    text_kv_addresses->destructive_truncate(sequence.kv->text, main_tokens);
+    // Resident-window mode: destructive truncation also speaks compact coordinates.
+    std::uint32_t main_trim = main_tokens;
+    static const bool windowed_trim = [] {
+        const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
+        return env != nullptr && env[0] != '\0';
+    }();
+    if (windowed_trim) {
+        const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
+        g_ninfer_kv_window_base_tokens  = window_base;
+        main_trim = main_tokens > window_base ? main_tokens - window_base : 0U;
+        if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+            std::fprintf(stderr, "[win] trim main=%u window_base=%u -> compact=%u\n", main_tokens,
+                         window_base, main_trim);
+            std::fflush(stderr);
+        }
+    }
+    text_kv_addresses->destructive_truncate(sequence.kv->text, main_trim);
     if (sequence.kv->backend) {
         backend_kv_addresses->destructive_truncate(*sequence.kv->backend, backend_tokens);
     }

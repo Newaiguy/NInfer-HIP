@@ -1086,6 +1086,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 prefill_chunk_prof.host_t0 = prefill_chunk_prof.chunk_t0;
             }
             while (remaining != 0) {
+                // Resident window (Leg B): drop the oldest KV pages before this chunk appends, so the
+                // append lands inside the always-resident page pool. No-op unless NINFER_RESIDENT_TOKENS.
+                ensure_kv_window(sequence, staged.cursor + nominal);
                 schedule_state.text_kv_base           = staged.cursor;
                 selectors                             = state_selectors(sequence);
                 schedule_state.state_source_slot      = selectors.source;
