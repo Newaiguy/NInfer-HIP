@@ -61,11 +61,31 @@ void validate_options(const EngineOptions& options) {
     }
 }
 
+// The driver keeps a slice of the adapter's VRAM out of reach without saying so:
+// cudaMemGetInfo still reports it as free, but committing past it does not fail --
+// every kernel just runs 4-6x slower (see OPTIMIZATION-LOG.md). Calibrated on
+// gfx1201 16 GB / ROCm 7.2 with a 4 KiB int4 KV: 4.06 GB of runtime reservations
+// still ran at 860 t/s prefill one day and 153 t/s the next, with an unchanged
+// hipMemGetInfo, so the edge drifts by ~0.4 GB with ambient desktop load. Reserve
+// 1.25 GiB to stay clear of the drift; NINFER_DRIVER_RESERVE_MB overrides it.
+constexpr std::size_t kUnreachableDeviceReserveBytes = 1280ULL * 1024ULL * 1024ULL;
+
+std::size_t unreachable_device_reserve_bytes() {
+    if (const char* env = std::getenv("NINFER_DRIVER_RESERVE_MB")) {
+        const unsigned long mb = std::strtoul(env, nullptr, 10);
+        if (mb != 0) {
+            return static_cast<std::size_t>(mb) * 1024ULL * 1024ULL;
+        }
+    }
+    return kUnreachableDeviceReserveBytes;
+}
+
 std::size_t current_free_device_bytes() {
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return free_bytes;
+    const std::size_t reserve = unreachable_device_reserve_bytes();
+    return free_bytes > reserve ? free_bytes - reserve : 0;
 }
 
 } // namespace
