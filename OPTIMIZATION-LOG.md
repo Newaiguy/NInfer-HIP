@@ -415,3 +415,10 @@ Next: measure the regwarp variant's VGPR/local-memory with llvm-objdump -t befor
 changes; if it spills, rewrite the dequant without arrays (scalar u32 packing) and re-test the
 barrier-ON cost -- if it drops below the staged path, the barrier was never the cost.
 
+
+## 2026-11-05 晚  decode 两条主路否证 + r7 prefill 内核
+- **r7 K-tile 内核命中**（commit ad58404, tag opt-r7kt-20261105）：prefill 把整个 16-slice 反量化 K tile 一次性暂存到 Vt 区（kCausalPromptWmmaKtBytes=0），每 key block 只剩一次 barrier。8K prefill 962.9(+1.9%)、96K prefill 424.1(打平)、MTP 80.20(+2.2%)、128K decode 22.86(+2.1%)；8K decode 35.33-35.42(等价 old6 中位 35.49)；96K decode 24.65(-2.7%) 唯一落后。
+- **否证：nontemporal 权重读**。IQ3_S 解码 5 处 load 改 __builtin_nontemporal_load（load 条数不变，单变量），8K decode 35.33 -> 30.11 (-10.5%)，prefill 955.7 不变。原因：AMD 的 .nt 绕过 L1/L2 填充，GEMV 靠几百个 outstanding load 的 MLP 撑带宽，绕缓存后有效延迟上升。已 git checkout 还原，复核 35.42 PASS。__ldcs 在 gfx1201 hipcc 上没有 u16/u8 重载（no matching function for call to '__ldcs'）。
+- **否证：GDN 投影 420 GB/s 是几何问题**。ggml_bridge_vec.cuh:530 T=1 时 vec_rows()=4、:742 per_block=kVecWarps(8)*vec_step(4)=32 行/block；GDN qkv 10240 行 -> 320 block / 64 CU = 5 个满 wave，每 block 读 87 KB 连续 slab。warp16(-2%)、行流8(-6.4%) 早已否证。420 GB/s 是 IQ4_XS 的 0.531 B/元素 ALU 税（IQ3_S 是 0.430，MLP 拿 531 GB/s）。
+- **decode 尺子不可用**：NINFER_PROFILE_DECODE=1 / NINFER_PROFILE_MIXER=1 是带 stream sync 的 host 计时（text.cpp:1356 注释自证），8K 实测 attn 192.4 / gdn 40.8 / mlp 41.2 ms per step，对照带宽真值(MLP 15.6, GDN 4.9)膨胀 2.7-8 倍。要拆分那 4.5 ms(16%) 分项外时间，必须照 text.cpp:2599-2619 的 prefill cudaEvent 无同步模板重做 decode 分段。
+- **splits 上限在 8K 就饱和**：small_t.cuh:93 splits=clamp(div_up(window,32/scale),4*scale,256)，scale=1 时 8K/96K/128K 全为 256，old6 同源(geometry hash 9bfc0cee0964)，96K 凹陷不是 split 几何。
