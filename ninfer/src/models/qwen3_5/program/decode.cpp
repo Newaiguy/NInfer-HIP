@@ -1,3 +1,4 @@
+#include "models/qwen3_5/execution/kv_window.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
@@ -336,13 +337,17 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         submit_range.emplace(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
-        ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
+        // Resident window: the attention envelope addresses compact KV slots, not absolute tokens.
+        ops::CausalAttentionExecutionEnvelope envelope{
+            maximum_frontier + 1 - g_ninfer_kv_window_base_tokens,
+            maximum_frontier + 1 - g_ninfer_kv_window_base_tokens};
         if (use_cuda_graph) {
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
             executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
-            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            envelope   = {profile.min_execution_frontier + 1 - g_ninfer_kv_window_base_tokens,
+                          profile.max_execution_frontier + 1 - g_ninfer_kv_window_base_tokens};
         }
 
         for (std::size_t row = 0; row < lanes.size(); ++row) {
