@@ -422,3 +422,12 @@ barrier-ON cost -- if it drops below the staged path, the barrier was never the 
 - **否证：GDN 投影 420 GB/s 是几何问题**。ggml_bridge_vec.cuh:530 T=1 时 vec_rows()=4、:742 per_block=kVecWarps(8)*vec_step(4)=32 行/block；GDN qkv 10240 行 -> 320 block / 64 CU = 5 个满 wave，每 block 读 87 KB 连续 slab。warp16(-2%)、行流8(-6.4%) 早已否证。420 GB/s 是 IQ4_XS 的 0.531 B/元素 ALU 税（IQ3_S 是 0.430，MLP 拿 531 GB/s）。
 - **decode 尺子不可用**：NINFER_PROFILE_DECODE=1 / NINFER_PROFILE_MIXER=1 是带 stream sync 的 host 计时（text.cpp:1356 注释自证），8K 实测 attn 192.4 / gdn 40.8 / mlp 41.2 ms per step，对照带宽真值(MLP 15.6, GDN 4.9)膨胀 2.7-8 倍。要拆分那 4.5 ms(16%) 分项外时间，必须照 text.cpp:2599-2619 的 prefill cudaEvent 无同步模板重做 decode 分段。
 - **splits 上限在 8K 就饱和**：small_t.cuh:93 splits=clamp(div_up(window,32/scale),4*scale,256)，scale=1 时 8K/96K/128K 全为 256，old6 同源(geometry hash 9bfc0cee0964)，96K 凹陷不是 split 几何。
+
+## 2026-11-05 深夜  decode 分项归属（消融法，新尺子）
+- cudaEvent 版 decode 探针（text.cpp:2623-2781 已存在但）在 CUDA graph 捕获流上失败：hipErrorCapturedEvent: operation not permitted on an event last recorded in a capturing stream。改用**消融法**（跳过某段看 ms/token 差），不受 graph 影响。
+- 8K, --max-new 3, tasks_cp8km：base decode 35.04 t/s = 28.54 ms/token；NINFER_SKIP_MLP=1 -> 81.66 t/s ⇒ **MLP 16.29 ms（57%）**；NINFER_SKIP_GDNPROJ=1 -> 41.26 ⇒ **GDN 投影 4.30 ms（15%）**；NINFER_SKIP_GDN=1 与 base 相同（该开关对 decode 无效）。
+- 反推 MLP 实际带宽 8.28 GB / 16.29 ms = **508 GB/s**（同卡 i-quant 上限 575）。
+- lm_head = weight/000140, shape [248320,5120], **gguf_q4_k, 715,161,600 B**（manifest 在 .ninfer 前 3 MB 的 JSON 里，字段 id/shape/format/bytes）⇒ 约 1.4-2.0 ms。
+- 归属：MLP 16.29 + GDN 4.30 + lm_head ~1.7 + attn+投影 ~3.0 ≈ 25.3 ms，剩余 ~3 ms 为 sample/launch 空隙。**没有 4.5 ms 黑洞**，之前是尺子坏了。
+- 结论：decode 57% 在 MLP 且已跑到 508/575，剩下的单位收益都在 1-2 ms 量级。
+
