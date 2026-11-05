@@ -1,0 +1,53 @@
+# Leg B — 主机 working-set 长上下文（设计定稿）
+
+目标：逻辑上下文可达 262144，显存里的 KV **只在 188K token 以内常驻**；超出的旧页放主机侧，
+按策略换入换出。不改 KV 精度（rk4v4-e8，16 KiB/token），不降低常驻部分的质量。
+
+非目标：不是「全注意力 262K」。超出常驻窗口的 key 默认不参与注意力（检索式），
+语义与 llama.cpp kvmem 的 method=retrieval 一致，需在 API 层标注。
+
+## 已经存在的地基（不要重写）
+- `infer/src/models/qwen3_5/program/storage/kv_store.h:1659` — `physical_page(handle, logical_page)`：
+  逻辑页 → 物理页的完整间接层，含 memberships。
+- `infer/src/core/paged_kv_cache.h` — 分页 KV，`kPagedKVPageSize = 64`（页 = 64 token = 1 MiB）。
+- `infer/src/models/qwen3_5/program/storage/host_kv_store.h:52` — `HostKVExtentStore`：
+  已实现主机侧 extent 分配 + 逻辑页副本 + 释放标记，注释明确「无 checkpoint / retention /
+  scheduling policy」⇒ 缺的正是策略层。
+- `infer/src/runtime/engine/context_cache/{resource_manager,materialization_planner,shared_capture_planner}.h`
+  — 多会话共享前缀与 pressure 规划器，已有 `pressure_spill_pages` 统计口径。
+- `infer/src/models/qwen3_5/program/planning/startup.cpp:116` — `physical_pages = plan.main_page_groups`
+  与 `logical_pages = page_count(capacity)` **本来就是两个独立量**，物理 < 逻辑无需新机制。
+
+## 缺的三件
+1. **策略层**：决定哪些逻辑页常驻。建议 resident 集合 =
+   sink（前 `kSinkPages` 页，默认 4 = 256 token）+ 尾部窗口（最近 `kResidentWindowTokens`）。
+   中间页按页 LRU 出栈到主机；命中再换入。策略放在
+   `program/planning/pressure.cpp` 旁边新增 `working_set_policy.cpp`，由 planner 注入。
+2. **搬运**：出栈/换入的 D2H/H2D。复用 `core/transfer_work.h` + `host_kv_store.h` 的 extent，
+   在 chunk 边界做（prefill 每 chunk 结束、decode 每 k 步），避免打断 graph capture
+   （capture 中的 stream 不能 record event）。
+3. **注意力范围**：decode/prefill 的 key 枚举要按「常驻页列表」而不是连续 [0, n)。
+   入口：`ops/softmax_attention/dense/causal_cache/small_t.cu:92-119`（splits 切分）、
+   `prompt.cu:97`（prefill grid）。最小改法：给 kernel 传 `resident_page_ids[]`，不改数学。
+
+## 实现顺序（每步可独立验收）
+- **B1 规划**：capacity 与 resident 解耦。`--ctx 262144 --resident-tokens 188416`，
+  plan dump 出现 `resident_pages < logical_pages`；小 prompt 全命中常驻，速度与今天一致。
+- **B2 全命中正确性**：resident ≥ 序列长度时，输出与全常驻**逐 token 相同**（gate 三臂不变）。
+- **B3 出栈**：超出窗口时把最旧页 D2H，注意力跳过它们；构造 >188K 的输入验证不报错、不崩。
+- **B4 换入**：retrieval 策略（sink + 尾部 + 最近 user span）选页换回，测 96K/188K/262K 三档速度与
+  质量抽样（同 prompt 与全常驻对比，人读关键句）。
+
+## 风险与判据
+- GDN 线性注意力状态与序列长度无关（0.673 GiB 固定），**不需要**参与换页；但会话恢复时必须一起存。
+- 质量：超出窗口的 key 不参与注意力 ⇒ 长文档末尾任务需实测；不达标就把 resident 窗口调大，
+  或退化为「全驻留到 188K 为止」并对外声明容量上限。
+- 速度预期：resident 188K 时 decode ≈ 22-23 t/s（今天 163840 = 35.1 t/s 是在 6K 实际长度下测得，
+  长度真到 188K 时注意力约 28 ms）。262K 逻辑长度、188K 常驻 ⇒ ≈ 20 t/s。
+- 常驻上限随环境漂移 ~0.4 GB（见 OPTIMIZATION-LOG），resident 默认值必须由容量规划算出，
+  不能写死 188416。
+
+## 当前状态
+- Leg A 结论：int4 KV 全驻留 262K 算术上不可能（权重 10.973 + KV 4.0 > 预算 14.8 GiB）。
+- 已发布容量护栏（commit b873d1c）：超出可用预算的 `--ctx` 快速失败并给建议上限。
+- B1 尚未开始。

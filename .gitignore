@@ -10,6 +10,7 @@
 !/MILESTONE*.md
 !/PORT_SPEC*.md
 !/_goal_calibration.md
+!/docs/
 
 # --- ninfer source tree (its own .gitignore applies inside) ---
 /ninfer/**/__pycache__/
