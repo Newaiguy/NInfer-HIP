@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <set>
@@ -109,6 +110,17 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     }
     if (const char* env_chunk = std::getenv("NINFER_PREFILL_CHUNK")) {
         options.prefill_chunk = static_cast<std::uint32_t>(std::strtoul(env_chunk, nullptr, 10));
+    }
+    if (const char* env_resident = std::getenv("NINFER_RESIDENT_TOKENS")) {
+        const unsigned long value = std::strtoul(env_resident, nullptr, 10);
+        if (value != 0 && value < options.max_context) {
+            // Resident-window mode rewrites the attention positions between steps, so a captured
+            // graph would bake the capture-time scan bound: run windowed sessions graph-free.
+            options.use_cuda_graph = false;
+        }
+        std::fprintf(stderr, "[opt] resident_env=%lu ctx=%u graph=%d\n", value, options.max_context,
+                     options.use_cuda_graph ? 1 : 0);
+        std::fflush(stderr);
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
@@ -231,11 +243,6 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
         const unsigned long value = std::strtoul(env_resident, nullptr, 10);
         if (value != 0) {
             resident_tokens = std::min<std::uint32_t>(static_cast<std::uint32_t>(value), options.max_context);
-        }
-        if (resident_tokens != options.max_context) {
-            // A resident window rewrites the attention positions after capture, so the captured
-            // graph would bake the wrong scan bound: run windowed sessions without graphs.
-            options.use_cuda_graph = false;
         }
     }
     auto resolution = resolve_kv_capacity(KvCapacityPolicy::explicit_capacity(resident_tokens),

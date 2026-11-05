@@ -67,3 +67,31 @@
 妯″瀷涓庡疄娴?96K/128K 涓ゆ。鍚诲悎锛埪?%锛夛紝鍙綔涓洪€夊瀷渚濇嵁銆?
 缁撹锛?*榛樿甯搁┗ 128K**銆傝姳 2.0 GiB 鏄惧瓨鎹?22 t/s锛岀鎶ゆ爮锛堥绠楃害 173K token / 3.81 GB 杩愯鏃讹級杩樻湁
 0.6 GiB 浣欓噺锛屼笉鍙?卤0.4 GB 婕傜Щ褰卞搷锛?28K 甯搁┗瑕嗙洊 262K 閫昏緫涓婁笅鏂囩殑 49%锛岃川閲忔槑鏄惧ソ浜?32K 甯搁┗銆?64K/96K 浣滀负鏇村揩鐨勫彲閫夐」锛?7.3 / 24.6 t/s锛夛紝鐢?--resident-tokens 鎺у埗锛岄粯璁ゅ€间粛鐢卞閲忚鍒掔畻鍑恒€?
+
+## W2 measured results (2026-11-05, build/infer_mini_nordc.exe 190,562,304 B)
+
+Sliding window now runs end-to-end. Key points:
+
+1. **Positions must be compacted for attention.** `small_t.cuh:222` derives the decode scan
+   length from `positions[tokens-1]`; feeding absolute positions means scanning the whole cache
+   even when only `tv` pages are resident. `TextContext::attention` now subtracts
+   `g_ninfer_kv_window_base_tokens` and feeds the compact positions to the attention op.
+   RoPE still uses absolute positions (relative distance is preserved under translation).
+2. **CUDA graph must be off in windowed mode.** The capture happens with base=0, so the
+   compact-position branch is baked at capture time and replays as full-length scans.
+   `normalize_engine_options()` clears `use_cuda_graph` when `NINFER_RESIDENT_TOKENS` is set
+   and smaller than `max_context`.
+3. Slide happens at the prefill chunk commit boundary (`ensure_kv_window`), not in
+   `ensure_sequence_kv_mapped` (that one runs once, before any page exists).
+
+| workload | resident window | prefill t/s | decode t/s | token IDs |
+| --- | --- | --- | --- | --- |
+| 98,155 tok | full (98K) | 424 | 24.90 | 16 11 220 17 11 220 18 11 (baseline) |
+| 98,155 tok | 32K | 571.6 | **29.15** | same as baseline |
+| 98,155 tok | 8K | 844.5 | **33.02** | same as baseline |
+
+Default path (no env var) is unchanged: 8K gate 35.42 / 936.6, GATE PASS.
+
+Lesson: `probe_rebuilt/compile_one.py` can fail while its wrapper still prints rc=0-ish tails;
+always grep the compile output for `error C`/`error:` before packing the lib, otherwise the
+link silently reuses the previous object and every measurement is a lie.
