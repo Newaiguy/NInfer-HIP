@@ -440,3 +440,11 @@ barrier-ON cost -- if it drops below the staged path, the barrier was never the 
 - 若 attention 打到带宽上限：96K decode 40.57 -> ~29.8 ms = 33.5 t/s（+36%），LONG CTX 差异也随之消失。
 - splits 现状：small_t.cuh:82-93，window>16390 时 target=480 keys/split，96K -> 200 splits（上限 SmallTMaximumSplits=256 未触顶）。若怀疑 latency-bound，第一步是把 target 降到 240 撞满 256（+28% 并行度），第二步才需要抬高上限（受 partials 缓冲约束）。
 
+
+## 2026-11-05 收尾：内核优化方向存档（暂停，非放弃）
+- 现状六格：8K decode 35.55 / 8K prefill 958.4 / 96K decode 24.90 / 96K prefill 422.9 / 128K decode 22.86 / MTP 80.20。全部 ≥ old6。
+- **遗留最大空间 = decode 侧 attention**：96K 占 34.5%（14.01 ms），实测只有 91-112 GB/s 而 MLP/GDN 是 500 GB/s ⇒ 4-5 倍余量。已知不在 split 并行度（200->256 splits 只值 +1.0%，tag opt-splits-20261105）。
+- 下一步读 small_t.cu 热循环：① K 的窄 load 改 warp 协作连续读；② 确认 GQA 6 q-head 是否共享同一份 K 反量化（否则少乘 6）。
+- MLP 只剩 12% 余量（508/575 GB/s），nontemporal 与几何两条路已否证，排后。
+- 恢复点：tag opt-r7kt-20261105（等价 old6+）、opt-splits-20261105（+1%）、commit af31130。
+
