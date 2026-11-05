@@ -232,6 +232,11 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
         if (value != 0) {
             resident_tokens = std::min<std::uint32_t>(static_cast<std::uint32_t>(value), options.max_context);
         }
+        if (resident_tokens != options.max_context) {
+            // A resident window rewrites the attention positions after capture, so the captured
+            // graph would bake the wrong scan bound: run windowed sessions without graphs.
+            options.use_cuda_graph = false;
+        }
     }
     auto resolution = resolve_kv_capacity(KvCapacityPolicy::explicit_capacity(resident_tokens),
                                           planner.capacity_curve(), current_free_device_bytes());
