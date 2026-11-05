@@ -920,10 +920,15 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .device              = options.device,
         .context_cache       = options.context_cache,
     };
-    const std::uint32_t logical_pages = page_count(inputs.capacity);
-    const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);
+    std::uint32_t resident_tokens = 0;
+    if (const char* env_resident = std::getenv("NINFER_RESIDENT_TOKENS")) {
+        resident_tokens = static_cast<std::uint32_t>(std::strtoul(env_resident, nullptr, 10));
+    }
+    resident_tokens = resident_tokens == 0 ? inputs.capacity : std::min(resident_tokens, inputs.capacity);
+    const std::uint32_t resident_pages  = std::max(page_count(resident_tokens), 1U);
+    const std::uint32_t minimum_pages   = std::max(resident_pages, inputs.max_concurrency);
     const std::uint64_t maximum_pages64 =
-        static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;
+        static_cast<std::uint64_t>(inputs.max_concurrency) * resident_pages;
     if (maximum_pages64 > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("maximum Main KV page count exceeds uint32");
     }

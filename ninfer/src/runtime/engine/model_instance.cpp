@@ -219,8 +219,15 @@ ConstructedModel construct_model(const EngineOptions& options, DeviceContext& de
     auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
     std::cerr << "[mini] cm-kv\n";
     std::cerr.flush();
-    auto resolution = resolve_kv_capacity(options.kv_capacity, planner.capacity_curve(),
-                                          current_free_device_bytes());
+    std::uint32_t resident_tokens = options.max_context;
+    if (const char* env_resident = std::getenv("NINFER_RESIDENT_TOKENS")) {
+        const unsigned long value = std::strtoul(env_resident, nullptr, 10);
+        if (value != 0) {
+            resident_tokens = std::min<std::uint32_t>(static_cast<std::uint32_t>(value), options.max_context);
+        }
+    }
+    auto resolution = resolve_kv_capacity(KvCapacityPolicy::explicit_capacity(resident_tokens),
+                                          planner.capacity_curve(), current_free_device_bytes());
     auto sequence   = std::move(planner).finalize(resolution.main_page_groups);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
