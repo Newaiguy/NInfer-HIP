@@ -1743,6 +1743,33 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    // Resident window: attention kernels derive their scan bound and causal mask from these
+    // positions, so they must address the COMPACT KV slot space (absolute - window base).
+    // RoPE keeps absolute positions (rope_positions) because the rotation is applied on write.
+    Tensor cache_positions_compact;
+    const Tensor* cache_positions_ptr = &cache_positions;
+    if (g_ninfer_kv_window_base_tokens != 0) {
+        const std::int32_t ccount = static_cast<std::int32_t>(cache_positions.ne[0]) *
+                                    cache_positions.ne[1] * cache_positions.ne[2] *
+                                    cache_positions.ne[3];
+        if (ccount > 0) {
+            Tensor delta = work_.alloc(DType::I32, {1, 1, 1, 1});
+            ops::set_i32_scalar(delta,
+                                -static_cast<std::int32_t>(g_ninfer_kv_window_base_tokens), s);
+            Tensor target = work_.alloc(DType::I32, {ccount});
+            ops::offset_i32_positions(cache_positions.view({ccount}), delta, target, s);
+            cache_positions_compact = target.view({cache_positions.ne[0], cache_positions.ne[1],
+                                                   cache_positions.ne[2], cache_positions.ne[3]});
+            cache_positions_ptr = &cache_positions_compact;
+            static std::uint32_t compact_traced_base = 0xFFFFFFFFu;
+            if (compact_traced_base != g_ninfer_kv_window_base_tokens) {
+                compact_traced_base = g_ninfer_kv_window_base_tokens;
+                std::fprintf(stderr, "[win] compact positions: count=%d window_base=%u\n", ccount,
+                             static_cast<unsigned>(g_ninfer_kv_window_base_tokens));
+                std::fflush(stderr);
+            }
+        }
+    }
     // Paired pre/post-rope dump: hold the pre-rope qn copy in a static host buffer and
     // resolve it against the post-rope qn right after text_rope, so both come from the
     // very same attention call (rotation is norm-preserving, so a norm mismatch means the
@@ -1862,7 +1889,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         Tensor a_batch        = a.view({dimension(config_.attention->head_dim),
                                         dimension(config_.attention->num_attention_heads), width,
                                         active_sequence_batch_});
-        Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
+        Tensor position_batch = cache_positions_ptr->view({width, active_sequence_batch_});
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
         ops::causal_softmax_attention(
             q_batch, k_batch, v_batch, position_batch, valid, kv_table_rows,
@@ -1874,7 +1901,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             a_batch, s);
     } else {
         ops::causal_softmax_attention(
-            qn, kn, v, cache_positions, Tensor{}, kv_table_rows,
+            qn, kn, v, *cache_positions_ptr, Tensor{}, kv_table_rows,
             {dimension(config_.attention->head_dim),
              dimension(config_.attention->num_attention_heads),
              dimension(config_.attention->num_key_value_heads)},
