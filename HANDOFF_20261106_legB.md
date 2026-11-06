@@ -47,7 +47,17 @@ HEAD = `95ee41a`（工作树干净）。默认路径 GATE PASS：8K decode 35.18
 - `Tensor` 在文件作用域需写 `ninfer::Tensor`。
 - 单跑 4-5 分钟，必须后台 job；两个 run 并发会污染计时。
 
-## 7. 红线（用户要求）
+## 7. W3 归档：已定方案（接手直接从这写）
+- 选**原始字节归档**，不改逻辑页状态机：滑出页 D2H 到 pinned host 缓冲 + 绝对 token 区间索引，召回时再 H2D 回新页并重发布页表行。
+- 不选逻辑副本路线（`attach_host_replica` + `dematerialize`）的原因：`kv_store.h:764` 的 `dematerialize` 强制要求 `host_replica==false`，走那条要先改页状态机，出错面大。
+- 现成样板在 `ninfer/src/models/qwen3_5/program/transactions/materialization.cpp:1147`：
+  `pages.physical_pool().copy_to_host(source, host_kv_extents->writable_view(*backup), device.transfer_stream);`
+  （同文件 `:1018` 是反向 copy_from_host 批量恢复）。
+- 取物理句柄：`KVAddressSpaceStore::physical_page(handle, index)`（`kv_store.h:1709`）／`physical(LogicalKVPageHandle)`（`:392`）。
+- 插入点：`context.cpp:1513` 调 `slide_prefix_pages` **之前**，遍历将被释放的 `[sink_pages, sink_pages+drop)` 页先 D2H；复用 `kv_store.h:1549` 的 `can_dematerialize` 判据，绝不在释放后复制。
+- 环境开关：`NINFER_KV_ARCHIVE=1`（默认关）。第一验收点 = 归档页数 == 滑移页数、29206 tok/常驻 8192 的 ID 串不变、速度不变。
+
+## 8. 红线（用户要求）
 - 只认 ≥ old6（8K 35.72 / 96K 25.33 / 128K 22.38 / MTP 78.50）或明确的可解释差距；33.x 不算成果。
 - 四格 GATE 不许回退；源码随时可回退（git + tag + zip 快照）。
 - GitHub 发布需单独授权。
