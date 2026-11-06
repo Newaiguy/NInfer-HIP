@@ -7,6 +7,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/workspace.h"
+#include "models/qwen3_5/program/storage/kv_retrieval.h"
 
 #include "core/nvtx.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
@@ -1769,6 +1770,17 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
+    // W4 retrieval: fold this chunk's pre-RoPE K/Q into the block index. The compact layer 0
+    // call is the first full-attention layer of every chunk, so the position copy behind
+    // begin_chunk happens once per chunk rather than once per layer.
+    if (auto* retrieval = ninfer::models::qwen3_5::detail::KVRetrieval::instance();
+        retrieval != nullptr) {
+        if (fidx == 0) {
+            retrieval->begin_chunk(static_cast<const std::int32_t*>(rope_positions.data),
+                                   static_cast<std::int32_t>(T), s);
+            retrieval->reset_query(s);
+        }
+    }
     // Resident window: attention kernels derive their scan bound and causal mask from these
     // positions, so they must address the COMPACT KV slot space (absolute - window base).
     // RoPE keeps absolute positions (rope_positions) because the rotation is applied on write.
@@ -1839,6 +1851,13 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     }
     text_rope(rope_for_op, *config_.rope_parameters, qn, kn, s);
     debug_layer_checksum("q-rope", fidx, qn, s);
+    // Post-rope: qn/kn now hold exactly what the cache stores, so a page mean of these keys
+    // dotted with the rotated query equals the mean true attention logit of that page.
+    if (auto* retrieval = ninfer::models::qwen3_5::detail::KVRetrieval::instance();
+        retrieval != nullptr) {
+        retrieval->accumulate_keys(kn.data, fidx, s);
+        retrieval->accumulate_query(qn.data, fidx, s);
+    }
     debug_layer_checksum("k-rope", fidx, kn, s);
     if (std::getenv("NINFER_ATTN_PROBE") != nullptr && !s_rope_pre_qn.empty()) {
         // The post-rope side: fire only when we actually captured a pre copy. Write both
@@ -3247,6 +3266,15 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     }
 
     prefill_split_frontier_ = -1;
+
+    // The prompt is complete: snapshot the query summary so the first decode step ranks archived
+    // pages against the question instead of whatever chunk happens to be in flight.
+    if (finalize_at_end && t0 >= T) {
+        if (auto* retrieval = ninfer::models::qwen3_5::detail::KVRetrieval::instance();
+            retrieval != nullptr) {
+            retrieval->freeze_query(s);
+        }
+    }
 
     timing.begin_wait();
     ctx_.synchronize();

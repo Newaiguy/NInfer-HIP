@@ -34,6 +34,9 @@ public:
         HostKVAllocation allocation;
         std::uint32_t begin_token = 0;
         std::uint32_t pages       = 0;
+        // Device bf16 mean key per page, [pages][kRetrievalLayers][4 kv heads][256], or nullptr
+        // when retrieval indexing is off. Owned by the archive; freed on eviction.
+        void* means = nullptr;
     };
 
     KVArchive()  = default;

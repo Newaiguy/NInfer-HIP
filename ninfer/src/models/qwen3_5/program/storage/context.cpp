@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/storage/kv_archive.h"
+#include "models/qwen3_5/program/storage/kv_retrieval.h"
 #include "models/qwen3_5/execution/kv_window.h"
 #include "core/device.h"
 
@@ -1459,6 +1460,7 @@ std::uint32_t kv_window_recall_pages() {
 // hold a distant range and the slide path must not index them under window coordinates. Before the
 // first swap they are ordinary recent context and have to be archived like everything else.
 bool g_kv_recall_armed = false;
+bool g_kv_retrieval_done = false;
 
 // Highest absolute token the recall path has already indexed. Each swap re-archives the slots it is
 // about to overwrite, and consecutive slides shift those slots by only a few pages, so without this
@@ -1538,6 +1540,11 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
             kv_window_sink_tokens() / kPagedKVPageSize,
             text_kv_addresses->entitlement(sequence.kv->text));
         const std::uint32_t drop_pages = (desired_base - current_base) / kPagedKVPageSize;
+        if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+            std::fprintf(stderr, "[win] slidepre base=%u desired=%u drop=%u sinkp=%u\n",
+                         current_base, desired_base, drop_pages, sink_pages);
+            std::fflush(stderr);
+        }
         // Leg B / kvmem W3-a: archive the pages that are about to be released. Both coordinates are
         // needed: the pool is indexed by COMPACT logical page (keep_prefix .. keep_prefix + drop) and
         // the archive index is the ABSOLUTE token range. The pinned sink occupies the low slots and
@@ -1570,6 +1577,14 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
                 dropped.push_back(text_kv_addresses->physical_page(sequence.kv->text, page));
             }
             if (!dropped.empty()) {
+                if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[win] archive %zu pages from %u (first=%u final=%u base=%u "
+                                 "watermark=%u)\n",
+                                 dropped.size(), first_absolute, first_page, final_page,
+                                 current_base, g_kv_archive_watermark);
+                    std::fflush(stderr);
+                }
                 archive->archive(text_kv_pages->physical_pool(), dropped, first_absolute,
                                  device.stream);
                 g_kv_archive_watermark =
@@ -1596,7 +1611,20 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
     // the freed pages, so the next chunk can materialize them again.
     text_kv_addresses->ensure_mapped_to_tokens(
         sequence.kv->text, absolute_end > shift ? absolute_end - shift : 0U, device.stream);
-    if (slid) { recall_into_tail(sequence); }
+    // Retrieval mode waits for the decode step that follows the prompt: only then does the query
+    // summary cover the question, and a ranking built from a mid-prefill chunk is meaningless.
+    if (slid && KVRetrieval::instance() == nullptr) { recall_into_tail(sequence); }
+    if (!slid && !g_kv_retrieval_done) {
+        if (KVRetrieval* retrieval = KVRetrieval::instance();
+            retrieval != nullptr && retrieval->prompt_complete()) {
+            if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-recall] trigger fired\n");
+                std::fflush(stderr);
+            }
+            g_kv_retrieval_done = true;
+            recall_into_tail(sequence);
+        }
+    }
 }
 
 // Leg B / kvmem W3-b: put an archived block back into the oldest tail slots.
@@ -1617,15 +1645,17 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         const char* env = std::getenv("NINFER_KV_RECALL_PAGES");
         return env != nullptr ? static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10)) : 0U;
     }();
-    if (recall_slots == 0) { return; }
     KVArchive* archive = KVArchive::instance();
     if (archive == nullptr) { return; }
+    KVRetrieval* retrieval = KVRetrieval::instance();
+    if (recall_slots == 0 && retrieval == nullptr) { return; }
     const std::uint32_t sink_pages = std::min<std::uint32_t>(
         kv_window_sink_tokens() / kPagedKVPageSize,
         text_kv_addresses->entitlement(sequence.kv->text));
     const std::uint32_t mapped = text_kv_addresses->mapped_pages(sequence.kv->text);
     if (mapped <= sink_pages) { return; }
-    const std::uint32_t slots = std::min(recall_slots, mapped - sink_pages);
+    const std::uint32_t want = recall_slots != 0 ? recall_slots : 64U;
+    const std::uint32_t slots = std::min(want, mapped - sink_pages);
     // Evict-then-fill, and in this order: the destination slots hold real window tokens at this
     // instant (the slide just shifted the tail down into them), so index those bytes under their
     // true absolute positions BEFORE overwriting them. Without this the archive would freeze at the
@@ -1654,8 +1684,64 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
                          dest_first + first_new * page_bytes, device.stream);
         g_kv_archive_watermark = dest_first + slots * page_bytes;
     }
-    const std::vector<KVArchive::RecallPage> sources =
-        archive->recall_pages(recall_first_token, slots);
+    std::vector<KVArchive::RecallPage> sources;
+    if (retrieval != nullptr) {
+        // W4: rank every archived page against the current query instead of trusting a hand-picked
+        // absolute token. Each block carries its own device mean-key record, one pointer per page.
+        std::vector<const void*> means;
+        std::vector<std::uint32_t> pages;
+        for (const KVArchive::Block& block : archive->blocks()) {
+            if (block.means == nullptr) { continue; }
+            for (std::uint32_t index = 0; index < block.pages; ++index) {
+                means.push_back(static_cast<const char*>(block.means) +
+                                static_cast<std::size_t>(index) * kRetrievalPageMeanBytes);
+                pages.push_back(block.begin_token / static_cast<std::uint32_t>(kPagedKVPageSize) +
+                                index);
+            }
+        }
+        const auto ranked = retrieval->rank(means, pages, device.stream);
+        if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+            const KVArchiveStats archive_stats = archive->stats();
+            std::fprintf(stderr, "[kv-rank] blocks=%llu pages=%llu evicted=%llu candidates=%zu top:",
+                         static_cast<unsigned long long>(archive_stats.blocks),
+                         static_cast<unsigned long long>(archive_stats.pages),
+                         static_cast<unsigned long long>(archive_stats.evicted), ranked.size());            for (std::size_t index = 0; index < ranked.size() && index < 5; ++index) {
+                std::fprintf(stderr, " %u@%.6f", ranked[index].absolute_page,
+                             static_cast<double>(ranked[index].score));
+            }
+            std::fprintf(stderr, "\n");
+            std::uint32_t held = 0;
+            std::uint32_t lowest = 0xFFFFFFFFU;
+            std::uint32_t highest = 0;
+            for (std::size_t index = 0; index < ranked.size() && index < slots; ++index) {
+                const std::uint32_t page = ranked[index].absolute_page;
+                lowest  = std::min(lowest, page);
+                highest = std::max(highest, page);
+                if (page >= 768 && page < 800) { ++held; }
+            }
+            std::fprintf(stderr, "[kv-rank] selected %zu pages range [%u,%u] needle_hits=%u\n",
+                         ranked.size() < slots ? ranked.size() : slots, lowest, highest, held);
+            std::fprintf(stderr, "[kv-rank] needle zone best:");
+            int shown = 0;
+            for (std::size_t index = 0; index < ranked.size() && shown < 3; ++index) {
+                if (ranked[index].absolute_page >= 768 && ranked[index].absolute_page < 800) {
+                    std::fprintf(stderr, " #%zu %u@%.6f", index, ranked[index].absolute_page,
+                                 static_cast<double>(ranked[index].score));
+                    ++shown;
+                }
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
+        for (const auto& candidate : ranked) {
+            if (sources.size() >= slots) { break; }
+            const std::vector<KVArchive::RecallPage> one =
+                archive->recall_pages(candidate.absolute_page * kPagedKVPageSize, 1);
+            if (!one.empty()) { sources.push_back(one.front()); }
+        }
+    } else {
+        sources = archive->recall_pages(recall_first_token, slots);
+    }
     if (sources.empty()) { return; }
     for (std::size_t index = 0; index < sources.size(); ++index) {
         const DeviceKVPageHandle destination =

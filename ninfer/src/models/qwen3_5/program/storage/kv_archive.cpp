@@ -1,4 +1,5 @@
 #include "models/qwen3_5/program/storage/kv_archive.h"
+#include "models/qwen3_5/program/storage/kv_retrieval.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -87,6 +88,7 @@ void KVArchive::archive(const DeviceKVPagePool& pool, std::span<const DeviceKVPa
     // `stream`, so synchronize before the arena hands those bytes back to the allocator.
     while (!arena_->can_allocate(layout, page_count) && !blocks_.empty()) {
         if (stream != nullptr) { (void)cudaStreamSynchronize(stream); }
+        if (blocks_.front().means != nullptr) { (void)cudaFree(blocks_.front().means); }
         blocks_.erase(blocks_.begin());
         ++stats_.evicted;
     }
@@ -110,6 +112,22 @@ void KVArchive::archive(const DeviceKVPagePool& pool, std::span<const DeviceKVPa
     const std::uint32_t end_token =
         first_absolute_token + page_count * static_cast<std::uint32_t>(kPagedKVPageSize);
     block.allocation = std::move(*allocation);
+
+    // Keep a device copy of the mean key of every page so a later recall pass (W4) can rank
+    // archived blocks against the current query without re-reading the window.
+    if (KVRetrieval::instance() != nullptr) {
+        void* means = nullptr;
+        const std::size_t mean_bytes =
+            static_cast<std::size_t>(page_count) * kRetrievalPageMeanBytes;
+        if (cudaMalloc(&means, mean_bytes) == cudaSuccess) {
+            KVRetrieval::instance()->copy_page_means(
+                first_absolute_token / static_cast<std::uint32_t>(kPagedKVPageSize), page_count,
+                means, stream);
+            block.means = means;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
 
     if (blocks_.empty()) {
         stats_.oldest_token = block.begin_token;

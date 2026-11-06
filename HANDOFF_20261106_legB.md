@@ -118,3 +118,80 @@ python probe_rebuilt\run_capture.py build\infer_mini_nordc.exe <model> --tasks t
 
 **下一步（W4）**：把 NINFER_KV_RECALL_TOKEN 这个手填区间换成自动选块——Mean-K 打分（pre-RoPE K 块均值 × 注意力层 × query head → 页维 softmax → 跨层/头平均 → top 块）。KVArchive::blocks() 已给出 {allocation, begin_token, pages}，
 ecall_pages(first, count) 已能按绝对 token 取页，接口够用。
+
+## 10. W4 检索选块：四次实验，负结果（2026-11-06 夜）
+
+### 做了什么
+
+新建 `program/storage/kv_retrieval.h` / `.cu`（namespace `ninfer::models::qwen3_5::detail`，class `KVRetrieval`），
+env `NINFER_KV_RETRIEVE=1` 门控，**默认关闭**。流程：prefill 期间在每层 `attn_mix` 里采集 K，按 64 token
+一页求均值存进 ring（`kRetrievalRingPages=512` 槽，`kPageElems=1024`、`kPageStride=16384`），
+归档时 `cudaMalloc` 一份每页均值挂到 `KVArchive::Block::means`（`kRetrievalPageMeanBytes`），
+prefill 结束后 `freeze_query()` 冻住最后一个 query token，`rank()` 用 16 层点积均值打分，
+`recall_into_tail()` 取 top-N 页从 archive 换入 `[sink_pages, sink_pages+n)` 槽位。
+
+### 四个真 bug（都已修，教训留着）
+
+1. **kernel 收到主机指针** → `hipErrorLaunchFailure`。`begin_chunk` 把 `std::vector<int32_t>` 的 `.data()`
+   直接传给 kernel 解引用。改成 `cudaMalloc` + `cudaMemcpyAsync` 到 `chunk_positions_device_`。
+2. **copy_page_means 堆溢出**（`0xC0000374`）。`std::vector<bf16> staging(page_count*kPageStride)` 只有 2 B/元素，
+   却用 `cudaMemcpy(..., kPageStride*sizeof(float))` 拷入。改成先落 `std::vector<float> sums` 再转 bf16。
+3. **环形槽碰撞**。`kRetrievalRingPages` 一度降到 128，但单个 chunk 最多跨 **320 页**（20480/64），
+   槽被复用后 `tags_[slot] != page` 使该页被跳过，均值全零 ⇒ 分数全部相同、
+   softmax 均匀到**恰好 `1/候选数 = 1/1311 = 0.000763`**。**分数精确等于 1/N 就是"全零/全等"的指纹。**
+   槽数必须 ≥ 单 chunk 最大跨页数，保持 512。
+4. **召回触发时机错**（最隐蔽）。原条件在 prefill 第一次滑移后的首个不跨页 chunk（base=3072）就触发，
+   此时还没有最终问题；更糟的是一旦 `g_kv_recall_armed=true`，`skip_pages=min(64, drop_pages)`，
+   而 prefill 后续 drop 只有 16 页 ⇒ `first_page == final_page` ⇒ **归档彻底停止**（只剩 112 页）。
+   现在改成 `prompt_complete()` 门控，`[kv-recall] trigger fired` 只在 prefill 结束后出现一次。
+
+### 结果：选块不达标（负结果）
+
+```
+[kv-layer] top page per layer: 0:760 1:760 ... 15:760
+[kv-rank] blocks=77 pages=1311 candidates=1311 top: 760@0.579657 1272@0.006481 ...
+[kv-rank] selected 64 pages range [51,1278] needle_hits=0
+[kv-rank] needle zone best: #322 769@0.000547 ...
+```
+
+needle 区（页 768–800，由 W3-b 二分硬证：`64@45056` 和 `64@43048` 失败、`64@47104` 和 `64@49152` 成功）
+在 top-64 里命中 **0**，最好名次 #322。四轮独立实验全部没有改变这个结论：
+
+| 实验 | 改动 | 结果 |
+|---|---|---|
+| 层聚合 | 逐层 z-score 后平均 | 16 层**都**把 760 排第一 |
+| query 取法 | 末 token / 末 32 token / 全 prompt | 排名几乎一致 |
+| 候选均值中心化 | 减去候选集均值再点积 | 与归一化版**逐位相同** |
+| 摘要粒度 | 64 token 均值 → 4 个 16 token 子块取 max | #309 → #322，等于没变 |
+| RoPE 相位 | 采集点从 `text_rope` **之前**挪到**之后**（缓存里真实存的旋转后 K），query 也只取最后一个 token | top-5 顺序完全不变 |
+
+### 判断
+
+页级均值打分衡量的是"token 身份方向有多接近"，不是"内容相关性"。把采集点移到 RoPE 之后（数学上
+`q_rot·mean(R(p)k) = mean` 真实注意力 logit 平均）**顺序仍然完全不变**，说明注意力相似度本身就不指向
+needle。一个合理推测：这个模型是混合架构（GDN + 16 层全注意力），长距离查找可能发生在 GDN 状态里，
+那 16 层全注意力并不承担检索职责。
+
+**召回机制本身是好的**（W3-b 手工指定窗口能答对，与参考答案逐 token 相同），坏的只是自动选块的打分函数。
+
+### 下一步（建议，未实现）
+
+1. **最可靠**：在 attention kernel 里按页累加真实 softmax 权重（最后一层、最后一个 query token），
+   用"这页被问题看了多少"直接当分数。不受 RoPE 影响，代价是给 kernel 加一路按页归约输出。
+2. 如果注意力质量也不行（支持上面的混合架构推测），检索需要换思路：不要靠 Q·K，改用
+   **每页存储 token 的文本指纹**（例如复用 sink 侧的小型分类器），或干脆把 W4 定为"手工区间 + 外部索引"。
+3. 现阶段这批代码**默认关闭**，四格 GATE 不受影响；`NINFER_KV_RETRIEVE=1` 打开才启用。
+
+### 复现
+
+```
+set NINFER_RESIDENT_TOKENS=20480
+set NINFER_SINK_TOKENS=2048
+set NINFER_KV_ARCHIVE=1
+set NINFER_KV_ARCHIVE_MIB=4096
+set NINFER_KV_RETRIEVE=1
+set NINFER_KV_RECALL_PAGES=64
+set NINFER_KV_RETRIEVE_TRACE=1
+set NINFER_WINDOW_TRACE=1
+python probe_rebuilt\run_capture.py build\infer_mini_nordc.exe <model> --tasks tasks_needle_mid_q.txt --ctx 262144 --max-new 16 --kv rk4v4-e8
+```
