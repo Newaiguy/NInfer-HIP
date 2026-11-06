@@ -1,0 +1,53 @@
+# HANDOFF 2026-11-06 — Leg B（常驻窗口 + 检索召回）交接
+
+## 1. 一句话现状
+长上下文**能跑、头部信息保得住、内核地基已通**；kvmem 完整版还差 **W3 块归档** 与 **W4 检索选块**。
+HEAD = `95ee41a`（工作树干净）。默认路径 GATE PASS：8K decode 35.18 / 96K 24.97 / MTP 81.02。
+
+## 2. 代码位置（全部相对 `D:\ninfer-hip-migrate`）
+- 源码 `ninfer/src`、`ninfer/include`（注意 include 下是 `ninfer/`，不是 `infer/`）。
+- 构建产物目录 `build`（无 n）；obj 在 `build_nordc`。
+- 模型 `E:/ninfer-models/Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer`。
+- 关键文件：
+  - 窗口滑移：`ninfer/src/models/qwen3_5/program/storage/kv_store.h:1537` `slide_prefix_pages`（sink 参数在第 4 位）。
+  - 滑移决策：`ninfer/src/models/qwen3_5/program/storage/context.cpp:1492` `ensure_kv_window`，调用点 `:1513-1526`。
+  - 压缩坐标：`ninfer/src/models/qwen3_5/execution/kv_window.h` 的 `g_ninfer_kv_window_base_tokens`（= shift，绝对位置 − shift = compact）。
+  - 注意力位置：`ninfer/src/models/qwen3_5/execution/text.cpp:1751`（compact positions）、`:2969`（chunk visible）、`:3166`（MTP ar_visible）、`ScopedKeyPositionMap`（文件中部，RAII 发布槽位映射）。
+  - 内核：`ninfer/src/ops/softmax_attention/dense/causal_cache/small_t_i8.cuh`（`key_pos`/`slot_count` 已支持任意槽位置换）、`launch.h` `CausalSmallTInvocation::key_position_map`、`key_position_hook.h`。
+  - 归档原语（现成）：`ninfer/src/core/paged_kv_cache.cpp:595` `copy_to_host` / `:636` `copy_from_host`；`kv_store.h` `attach_host_replica:719 / dematerialize:762 / can_drop_device_replica:508`；样板 `program/transactions/materialization.cpp:1147 / :1018`。
+  - 准入：`program/planning/pressure.cpp:2580` `isolated_request_feasible`（窗口模式已 clamp）、`program/planning/request_plan.cpp:262`（entitlement 按常驻窗口）。
+
+## 3. 已完成（有数据）
+- **W1 容量解耦**：`NINFER_RESIDENT_TOKENS` 让逻辑容量（--ctx）与物理页数分离，`--ctx 262144 --resident 131072` 可跑；262144 全常驻在本卡**数学不可行**（权重已超「预算−KV」）。
+- **W2 窗口**：chunk 边界滑移 + sink 前缀（`NINFER_SINK_TOKENS`）。98155 tok + sink2048 + 尾8192：prefill 841 / decode 33.18，输出与全上下文**逐 token 相同**；仅尾窗则跑偏。
+- **内核地基**：decode 内核不再假设「槽位==位置」，接受任意槽位映射；单位序下 ID 串与改动前一致（29206 tok → `760 1970 369 2972 22 37 18 42 24 48 159034 248046`，33.29 t/s）。
+- 关键实测：151743 tok + 172032 窗 = prefill 322 / decode 21.34。
+
+## 4. 下一步（一条铁路，按序做，不要分叉）
+1. **W3-a 归档**：在 `kv_store.h:1549-1558` 的两个循环**之前**加 `NINFER_KV_ARCHIVE` 门控的 D2H：对 `[keep_prefix, keep_prefix+drop_pages)` 逐页复制到 pinned host 缓冲，记录绝对 token 区间；复用 `can_dematerialize` 判据，绝不在释放后复制。
+   验收：29206 tok/常驻 8192 跑通、ID 不变、速度不变、归档页数=滑移页数。
+2. **W3-b 换入**：按需求把归档页 H2D 回同一/新槽位，重建页表行（`tables_->publish`），并让 `ScopedKeyPositionMap` 发布真实置换（非单位序）。
+   验收：故意构造「sink 段 + 少量召回块」布局，输出应优于纯尾窗。
+3. **W4 检索**：Mean-K 打分（pre-RoPE K 的块均值）× 全部注意力层 × query head → 页维 softmax → 跨层/头平均 → 选 top 块；再接一跳图传播（alpha 0.2，相邻 0.05 / 出边 0.1 / 跨消息 0.25）。默认 sink 12288 + recent 1024，query span 取最后一条 user 的 512 token。
+   验收：`tasks_needle_mid.txt`（口令埋在中段）能答对；96K decode 速度不劣于纯尾窗。
+4. **W5 双门**：CLI 暴露 `--resident-tokens / --sink-tokens / --archive-mib`，与旧路径互不影响；四格 GATE(TOL 0.03) 必须 PASS。
+
+## 5. 构建与测试（照抄，别自创）
+- 单 TU：`python probe_rebuilt\compile_one.py models/qwen3_5/execution/text.cpp`（src_rel 相对 `ninfer/src`）。
+- 打包：`python build\_mklib3.py`（428 src + 21 extra = 449 obj）。
+- 链接：`$env:NINFER_NORDC="1"; python probe_rebuilt\link_exe.py` → `build\infer_mini_nordc.exe`。
+- 跑测：`python probe_rebuilt\run_capture.py build\infer_mini_nordc.exe <model> --tasks <f> --ctx N --max-new M --kv rk4v4-e8`。
+- 门禁：`python build\_gate.py --arms 8k,96k,mtp`。
+
+## 6. 坑（踩过的，别重踩）
+- `compile_one.py` **失败也返回 0**：必须落盘日志 + 数 `error:`（`PYTHONIOENCODING=utf-8`，否则 GBK 打印崩）。
+- 改 `kv_store.h` 的结构体/内联实现 → 必须**全量重编**，否则 obj ABI 不一致，运行期报 `KV address space is not reservable`。
+- 进程级 hook（`g_attention_key_position_map`）配 arena 复用 → 必须 RAII 限定 launch 作用域，`slot_count` = **已提交 compact frontier**，不能给窗口容量。
+- 窗口模式下 CUDA graph 必须关（`normalize_engine_options` 已处理），否则捕获期 base=0 被烘死。
+- `Tensor` 在文件作用域需写 `ninfer::Tensor`。
+- 单跑 4-5 分钟，必须后台 job；两个 run 并发会污染计时。
+
+## 7. 红线（用户要求）
+- 只认 ≥ old6（8K 35.72 / 96K 25.33 / 128K 22.38 / MTP 78.50）或明确的可解释差距；33.x 不算成果。
+- 四格 GATE 不许回退；源码随时可回退（git + tag + zip 快照）。
+- GitHub 发布需单独授权。
