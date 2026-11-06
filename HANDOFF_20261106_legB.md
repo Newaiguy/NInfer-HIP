@@ -61,3 +61,28 @@ HEAD = `95ee41a`（工作树干净）。默认路径 GATE PASS：8K decode 35.18
 - 只认 ≥ old6（8K 35.72 / 96K 25.33 / 128K 22.38 / MTP 78.50）或明确的可解释差距；33.x 不算成果。
 - 四格 GATE 不许回退；源码随时可回退（git + tag + zip 快照）。
 - GitHub 发布需单独授权。
+
+## 9. W3-a 归档：已完成（2026-11-06，commit 1d49079）
+
+实现位置（**没有改 `kv_store.h`**，所以只重编了 1 个 TU + 1 个新文件）：
+- 新模块 `ninfer/src/models/qwen3_5/program/storage/kv_archive.{h,cpp}`：进程级 `KVArchive`，
+  自建独立 `HostKVArena`（pinned，默认 2048 MiB），FIFO 驱逐（驱逐前 `cudaStreamSynchronize`）。
+- 挂接点 `context.cpp:1519-1534`，在 `slide_prefix_pages` **之前**：用 `physical_page(handle, page)`
+  取 `[sink_pages, sink_pages+drop_pages)` 的物理句柄，`physical_pool().copy_to_host(...)` 异步 D2H。
+- 绝对坐标（踩过的坑）：`window_base_tokens` 只累计**被滑走的页**，尾部真实起点要加 sink，
+  所以首个被丢页的绝对 token = `sink_pages * kPagedKVPageSize + current_base`。
+  早期按 `shift + sink_pages*page` 算会让第 1 块与第 0 块**重叠 2048 token**。
+
+验收（`tasks_needle.txt`，98215 tok，`--ctx 262144 --resident 10240 --sink 2048`）：
+- 归档块 86 == 滑移次数 86；归档页 1407 == 90048/64 ✓
+- 块区间连续无重叠：`[2048,5120) → [5120,6144) → [6144,7168) → …`
+- 归档开/关 ID 串**逐 token 相同**：`45 669 24312 10846 8006 5434 12 19 19 22 16 248046`
+- 速度无回退：prefill 801.997 → 800.446；decode 33.14 → 33.62（11 token，噪声内）
+- 三格 GATE（8k/96k/mtp）PASS。
+
+复现命令：`cmd /c build\_arch128.bat`（A 关 / B 开，各自落 `build\_archA128.txt` / `_archB128.txt`）。
+
+**下一手直接做 W3-b**：`KVArchive::blocks()` 已有 `{allocation, begin_token, pages}`，
+换入用 `DeviceKVPagePool::copy_from_host(HostKVAllocationConstView, span<const DeviceKVPageHandle>, stream)`
+（`paged_kv_cache.cpp:636`），目标槽位要新分配逻辑页、重发 `tables_->publish`，并让
+`ScopedKeyPositionMap` 发布**真实的**槽位→位置映射（不再是单调 identity）。
