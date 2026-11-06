@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/kv_window.h"
+#include "ops/softmax_attention/dense/causal_cache/key_position_hook.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/ffn.h"
@@ -28,6 +29,31 @@
 #include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/mtp_pack.h"
+
+namespace {
+
+// Resident window: hand the decode/prefill kernels an explicit slot -> compact
+// position map for the lifetime of one launch region. Raised only around the calls
+// that consume it, because the hook is process wide while work_ is a reused arena:
+// a stale pointer there would turn unrelated attention calls into dirty reads.
+class ScopedKeyPositionMap {
+public:
+    ScopedKeyPositionMap() = default;
+    ScopedKeyPositionMap(ninfer::Tensor* map, std::int32_t slots) { arm(map, slots); }
+    void arm(ninfer::Tensor* map, std::int32_t slots) {
+        ninfer::ops::g_attention_key_position_map =
+            map == nullptr ? nullptr : static_cast<const std::int32_t*>(map->data);
+        ninfer::ops::g_attention_key_slots = slots;
+    }
+    ~ScopedKeyPositionMap() {
+        ninfer::ops::g_attention_key_position_map = nullptr;
+        ninfer::ops::g_attention_key_slots          = 0;
+    }
+    ScopedKeyPositionMap(const ScopedKeyPositionMap&)            = delete;
+    ScopedKeyPositionMap& operator=(const ScopedKeyPositionMap&) = delete;
+};
+
+}  // namespace
 #include "ops/launcher/paged_kv_window.h"
 #include "ninfer/ops/position.h"
 #include "ninfer/ops/residual_add.h"
@@ -2970,6 +2996,15 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                          g_ninfer_kv_window_base_tokens;
             const ops::CausalAttentionExecutionEnvelope chunk_envelope{visible, visible};
             ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, chunk_envelope);
+            // Slot -> compact position map for the retained window (identity order today;
+            // recall blocks will publish a permutation here instead).
+            ScopedKeyPositionMap scoped_key_pos;
+            Tensor key_pos_map;
+            if (g_ninfer_kv_window_base_tokens != 0 && visible > 0) {
+                key_pos_map = work_.alloc(DType::I32, {static_cast<std::int32_t>(visible)});
+                ops::fill_i32_positions(key_pos_map, 0, s);
+                scoped_key_pos.arm(&key_pos_map, static_cast<std::int32_t>(visible));
+            }
 
             Tensor x = roots.residual;
             ops::embedding(ids_device, *embed_, x, s);
@@ -3167,6 +3202,15 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             g_ninfer_kv_window_base_tokens;
                         const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible,
                                                                                 ar_visible};
+                        ScopedKeyPositionMap scoped_key_pos;
+                        Tensor key_pos_map;
+                        if (g_ninfer_kv_window_base_tokens != 0 && ar_visible > 0) {
+                            key_pos_map =
+                                work_.alloc(DType::I32, {static_cast<std::int32_t>(ar_visible)});
+                            ops::fill_i32_positions(key_pos_map, 0, s);
+                            scoped_key_pos.arm(&key_pos_map,
+                                               static_cast<std::int32_t>(ar_visible));
+                        }
                         mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position,
                                             ar_envelope, next_hidden, logits, next_token);
                         CUDA_CHECK(cudaMemcpyAsync(io_.mtp->ar_hidden.data, next_hidden.data,
