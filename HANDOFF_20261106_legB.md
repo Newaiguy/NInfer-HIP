@@ -262,3 +262,27 @@ needle 区从 #322 提到 **#35**，峰值页 760 距离答案所在区间（768
 
 - 重放的代价 = 最后一个 chunk 的 prefill，chunk 越大越贵（本例 4 token ≈ 0）。
 - 检索默认仍然**关闭**（要显式 `NINFER_KV_RETRIEVE=1`），四格 GATE 走的还是老路径。
+
+## 11. W5 完成：窗口与检索参数上了命令行
+
+`milestones/20260928_decode26_prefill431/probe/mini_main.cpp` 里新增四条参数，直接用 `_putenv_s`
+写回环境变量（下游读取点一行没改，风险最低）：
+
+| 参数 | 环境变量 |
+|---|---|
+| `--resident-tokens N` | `NINFER_RESIDENT_TOKENS` |
+| `--sink-tokens N` | `NINFER_SINK_TOKENS` |
+| `--archive-mib N` | `NINFER_KV_ARCHIVE_MIB`（同时置 `NINFER_KV_ARCHIVE=1`） |
+| `--kv-retrieval 1` | `NINFER_KV_RETRIEVE` |
+
+改完要重编这个 TU：`python probe_rebuilt\compile_abs.py "<abs path>\mini_main.cpp" mini_main.obj`，
+再 `python build\_mklib3.py` + `$env:NINFER_NORDC="1"; python probe_rebuilt\link_exe.py`。
+（只跑 `_mklib3.py` 不会重编 extras，lib 字节数不变就是没编。）
+
+验收（全部走参数，环境变量一个不设）：
+
+```
+--resident-tokens 20480 --sink-tokens 2048 --archive-mib 4096 --kv-retrieval 1
+===IDS needlemid=== 45 669 24312 10846 8006 5434 12 19 19 22 16 248046
+[kv-replay] replayed 4 tokens from 98178
+```
