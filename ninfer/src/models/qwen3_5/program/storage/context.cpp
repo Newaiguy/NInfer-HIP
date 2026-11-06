@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
+#include "models/qwen3_5/program/storage/kv_archive.h"
 #include "models/qwen3_5/execution/kv_window.h"
 #include "core/device.h"
 
@@ -1514,9 +1515,26 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         const std::uint32_t sink_pages = std::min<std::uint32_t>(
             kv_window_sink_tokens() / kPagedKVPageSize,
             text_kv_addresses->entitlement(sequence.kv->text));
+        const std::uint32_t drop_pages = (desired_base - current_base) / kPagedKVPageSize;
+        // Leg B / kvmem W3-a: archive the pages that are about to be released. Both coordinates are
+        // needed: the pool is indexed by COMPACT logical page (keep_prefix .. keep_prefix + drop) and
+        // the archive index is the ABSOLUTE token range. The pinned sink occupies the low slots and
+        // is never dropped, so the moving tail starts at sink_pages * kPagedKVPageSize; window_base
+        // accumulates exactly the tokens slid off that tail, so the first dropped slot holds
+        // absolute token sink_pages * kPagedKVPageSize + current_base.
+        if (KVArchive* archive = KVArchive::instance()) {
+            const std::uint32_t first_absolute =
+                current_base + sink_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+            std::vector<DeviceKVPageHandle> dropped;
+            dropped.reserve(drop_pages);
+            for (std::uint32_t page = sink_pages; page < sink_pages + drop_pages; ++page) {
+                dropped.push_back(text_kv_addresses->physical_page(sequence.kv->text, page));
+            }
+            archive->archive(text_kv_pages->physical_pool(), dropped, first_absolute,
+                             device.stream);
+        }
         text_kv_addresses->slide_prefix_pages(
-            sequence.kv->text, (desired_base - current_base) / kPagedKVPageSize, device.stream,
-            sink_pages);
+            sequence.kv->text, drop_pages, device.stream, sink_pages);
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
             std::fprintf(stderr, "[win] slide -> base=%u (abs_end=%u) frontier=%u\n",
                          text_kv_addresses->window_base_tokens(sequence.kv->text), absolute_end,
