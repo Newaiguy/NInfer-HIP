@@ -1733,11 +1733,18 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
             std::fprintf(stderr, "\n");
             std::fflush(stderr);
         }
-        for (const auto& candidate : ranked) {
-            if (sources.size() >= slots) { break; }
-            const std::vector<KVArchive::RecallPage> one =
-                archive->recall_pages(candidate.absolute_page * kPagedKVPageSize, 1);
-            if (!one.empty()) { sources.push_back(one.front()); }
+        // The ranker peaks near the document that holds the answer rather than exactly on it, so
+        // each hit expands forward into its neighbours before the next hit is considered.
+        if (!ranked.empty()) {
+            static const std::uint32_t backoff = [] {
+                const char* env = std::getenv("NINFER_KV_RECALL_BACKOFF");
+                return env != nullptr ? static_cast<std::uint32_t>(std::atoi(env)) : 8U;
+            }();
+            const std::uint32_t peak  = ranked.front().absolute_page;
+            const std::uint32_t start = peak > backoff ? peak - backoff : 0U;
+            const std::vector<KVArchive::RecallPage> run =
+                archive->recall_pages(start * kPagedKVPageSize, static_cast<std::uint32_t>(slots));
+            sources.assign(run.begin(), run.end());
         }
     } else {
         sources = archive->recall_pages(recall_first_token, slots);

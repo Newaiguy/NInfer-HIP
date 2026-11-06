@@ -32,6 +32,7 @@ namespace {
 constexpr int kPageElems   = kRetrievalKVHeads * kRetrievalHeadDim;  // 1024 values per layer
 constexpr int kLayerStride = kRetrievalSubChunks * kPageElems;       // per layer
 constexpr int kPageStride  = kRetrievalLayers * kLayerStride;        // per-page summary
+constexpr int kScoreUnits  = kRetrievalLayers * kRetrievalKVHeads;   // one score per (layer, head)
 constexpr int kQueryGroup  = kRetrievalQueryHeads / kRetrievalKVHeads;
 
 // Folds one chunk into the per-page pre-RoPE key sums.
@@ -128,7 +129,6 @@ __global__ void kscore_page_kernel(const __nv_bfloat16* const* __restrict__ page
     const __nv_bfloat16* page = page_means[entry];
     const int tid             = threadIdx.x;
     for (int layer = 0; layer < kRetrievalLayers; ++layer) {
-        float best = -1.0e30F;
         for (int sub = 0; sub < kRetrievalSubChunks; ++sub) {
             float local = 0.0F;
             if (tid < kPageElems) {
@@ -139,17 +139,19 @@ __global__ void kscore_page_kernel(const __nv_bfloat16* const* __restrict__ page
             }
             shared[tid] = local;
             __syncthreads();
-            for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-                if (tid < stride) { shared[tid] += shared[tid + stride]; }
+            for (int stride = kRetrievalHeadDim / 2; stride > 0; stride >>= 1) {
+                const int lane = tid % kRetrievalHeadDim;
+                if (lane < stride) { shared[tid] += shared[tid + stride]; }
                 __syncthreads();
             }
-            if (tid == 0 && shared[0] > best) { best = shared[0]; }
+            if ((tid % kRetrievalHeadDim) == 0) {
+                const int head = tid / kRetrievalHeadDim;
+                float& slot    = scores[static_cast<std::size_t>(entry) * kScoreUnits +
+                                     layer * kRetrievalKVHeads + head];
+                if (sub == 0 || shared[tid] > slot) { slot = shared[tid]; }
+            }
             __syncthreads();
         }
-        if (tid == 0) {
-            scores[static_cast<std::size_t>(entry) * kRetrievalLayers + layer] = best;
-        }
-        __syncthreads();
     }
 }
 
@@ -418,8 +420,8 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
                              cudaMemcpyHostToDevice, stream));
     float* device_scores = nullptr;
     KV_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_scores),
-                        sizeof(float) * static_cast<std::size_t>(entries) * kRetrievalLayers));
-    std::vector<float> raw(static_cast<std::size_t>(entries) * kRetrievalLayers, 0.0F);
+                        sizeof(float) * static_cast<std::size_t>(entries) * kScoreUnits));
+    std::vector<float> raw(static_cast<std::size_t>(entries) * kScoreUnits, 0.0F);
     std::vector<float> scores(static_cast<std::size_t>(entries), 0.0F);
     const int threads = kPageElems;
     const int shared  = threads * static_cast<int>(sizeof(float));
@@ -432,7 +434,7 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
         device_scores, entries);
     KV_CHECK(cudaGetLastError());
     KV_CHECK(cudaMemcpyAsync(raw.data(), device_scores,
-                             sizeof(float) * static_cast<std::size_t>(entries) * kRetrievalLayers,
+                             sizeof(float) * static_cast<std::size_t>(entries) * kScoreUnits,
                              cudaMemcpyDeviceToHost, stream));
     KV_CHECK(cudaStreamSynchronize(stream));
     KV_CHECK(cudaFree(device_scores));
@@ -442,35 +444,35 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
     // Every layer votes with the same weight: raw cosines are not comparable between layers, so
     // each layer's scores are standardised across the candidates before they are averaged. Without
     // this the layer with the widest dynamic range decides the ranking on its own.
-    for (int layer = 0; layer < kRetrievalLayers; ++layer) {
+    for (int unit = 0; unit < kScoreUnits; ++unit) {
         float mean = 0.0F;
         for (int index = 0; index < entries; ++index) {
-            mean += raw[static_cast<std::size_t>(index) * kRetrievalLayers + layer];
+            mean += raw[static_cast<std::size_t>(index) * kScoreUnits + unit];
         }
         mean /= static_cast<float>(entries);
         float variance = 0.0F;
         for (int index = 0; index < entries; ++index) {
-            const float delta = raw[static_cast<std::size_t>(index) * kRetrievalLayers + layer] - mean;
+            const float delta = raw[static_cast<std::size_t>(index) * kScoreUnits + unit] - mean;
             variance += delta * delta;
         }
         const float deviation = std::sqrt(variance / static_cast<float>(entries)) + 1.0e-9F;
         for (int index = 0; index < entries; ++index) {
-            scores[static_cast<std::size_t>(index)] +=
-                (raw[static_cast<std::size_t>(index) * kRetrievalLayers + layer] - mean) / deviation;
+            const float z = (raw[static_cast<std::size_t>(index) * kScoreUnits + unit] - mean) / deviation;
+            float& slot   = scores[static_cast<std::size_t>(index)];
+            if (unit == 0 || z > slot) { slot = z; }
         }
     }
-    for (float& value : scores) { value /= static_cast<float>(kRetrievalLayers); }
     if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
-        std::fprintf(stderr, "[kv-layer] top page per layer:");
-        for (int layer = 0; layer < kRetrievalLayers; ++layer) {
+        std::fprintf(stderr, "[kv-unit] top page per (layer,head):");
+        for (int unit = 0; unit < kScoreUnits; ++unit) {
             int best = 0;
             for (int index = 1; index < entries; ++index) {
-                if (raw[static_cast<std::size_t>(index) * kRetrievalLayers + layer] >
-                    raw[static_cast<std::size_t>(best) * kRetrievalLayers + layer]) {
+                if (raw[static_cast<std::size_t>(index) * kScoreUnits + unit] >
+                    raw[static_cast<std::size_t>(best) * kScoreUnits + unit]) {
                     best = index;
                 }
             }
-            std::fprintf(stderr, " %d:%u", layer, absolute_pages[static_cast<std::size_t>(best)]);
+            std::fprintf(stderr, " %d:%u", unit, absolute_pages[static_cast<std::size_t>(best)]);
         }
         std::fprintf(stderr, "\n");
         std::fflush(stderr);
