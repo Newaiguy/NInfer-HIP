@@ -286,3 +286,26 @@ needle 区从 #322 提到 **#35**，峰值页 760 距离答案所在区间（768
 ===IDS needlemid=== 45 669 24312 10846 8006 5434 12 19 19 22 16 248046
 [kv-replay] replayed 4 tokens from 98178
 ```
+
+## 12. 多用例验收：召回不只是单例走运
+
+用例：96k 语料（`tasks_fw96k.txt` 的正文），needle 埋在不同深度、各有不同口令，逐题单独提问。
+开关只差一个 `--kv-retrieval 1`，其余参数完全相同
+（`--ctx 262144 --max-new 16 --kv rk4v4-e8 --resident-tokens 20480 --sink-tokens 2048 --archive-mib 4096`）。
+
+| 用例 | needle 深度 | 检索关 | 检索开 |
+|---|---|---|---|
+| `needle_q25` | 25% | miss | **HIT** |
+| `needle_q50` | 50% | miss | **HIT** |
+| `needle_q75` | 75% | miss | **HIT** |
+| `needle_q92` | 92%（仍在常驻窗口内） | HIT | HIT（ID 串逐 token 相同） |
+
+前三个用例的 needle 都已被滑出窗口，关闭检索时模型答错；打开检索后全部答对。
+第四个用例 needle 本来就在窗口里，检索开关不影响结果——**没有回归**。
+
+复现：`python build\_multicase.py`（生成四个 `tasks_needle_q*.txt` 并跑八次），
+结果落在 `build\_multicase.txt`。
+
+一个坑：`releases\ninfer-hip-0.1.0-pre-r8\bin\ninfer_mini_nordc.exe` 单独启动会 0xC0000135
+（找不到 DLL，依赖 ROCm 运行库在 PATH 上）；验证时用的是 `build\infer_mini_nordc.exe`，
+两者 SHA256 相同（`5433232E…3C3B2B`）。发布包要独立可用，得把依赖 DLL 一并放进 `bin/`。
