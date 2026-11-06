@@ -229,3 +229,36 @@ needle 区从 #322 提到 **#35**，峰值页 760 距离答案所在区间（768
 要真正生效，需要在 prefill 结束、召回完成之后**把最后一个 chunk 再跑一遍**（`prefill_chunk`
 对同一段 `full_ids` 的第二次调用即可；该 chunk 的 K/V 已经写过，重算只是让它带着召回页重新
 参加一次注意力）。否则无论选块多准，问题那一次前向都看不到它。
+
+### 10.2 通了：自动检索 → 召回 → **重放最后一个 chunk**
+
+关键一步：召回发生在 `commit_sequence_kv()` 里，而那时**最后一个 chunk 的注意力已经算完了**。
+修法是在 `prefill.cpp` 的 chunk 循环里，最后一块提交之后立刻**把这一块再跑一遍**
+（`prefill_text_chunk` 同一个 base/length，`finalize_at_end=true`），这样召回页才真正被
+"读问题的那一次前向"看到。实测重放只有 **4 个 token**（最后一个 chunk 本来就很短），代价可忽略。
+
+守卫：`static thread_local bool in_recall_replay`，否则重放会递归（每个 chunk 都判定
+`remaining == 0`，第一版就是这么炸的，日志里出现 `[kv-replay] replayed 1024 tokens from 0/1024/2048`）。
+判定条件必须用 `staged.cursor == staged.prompt_tokens`，不能用 `remaining == 0`。
+
+**结果（默认参数，无任何调参）：**
+
+```
+===IDS needlemid=== 45 669 24312 10846 8006 5434 12 19 19 22 16 248046   ← 与参考答案逐 token 相同
+[kv-recall] 112 pages from token 45056 -> slots [32,144) (mapped 320)
+[kv-replay] replayed 4 tokens from 98178
+```
+
+整条链路全自动：`NINFER_KV_RETRIEVE=1` 打开后，采集 → 打分 → 选块 → 换入 → 重放，
+不需要 `NINFER_KV_RECALL_TOKEN` 手工指定。
+
+### 默认值（已内置）
+
+- `NINFER_KV_RECALL_PAGES` 缺省 **112** 页。
+- 回退量缺省 **slots/2**，即召回窗口以峰值页为中心对称展开（峰值 760 → 起点 704 → token 45056）。
+- 重放缺省开启，`NINFER_KV_REPLAY=0` 可关。
+
+### 仍需注意
+
+- 重放的代价 = 最后一个 chunk 的 prefill，chunk 越大越贵（本例 4 token ≈ 0）。
+- 检索默认仍然**关闭**（要显式 `NINFER_KV_RETRIEVE=1`），四格 GATE 走的还是老路径。

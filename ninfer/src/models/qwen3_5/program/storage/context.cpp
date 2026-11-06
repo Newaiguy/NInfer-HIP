@@ -1654,7 +1654,9 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         text_kv_addresses->entitlement(sequence.kv->text));
     const std::uint32_t mapped = text_kv_addresses->mapped_pages(sequence.kv->text);
     if (mapped <= sink_pages) { return; }
-    const std::uint32_t want = recall_slots != 0 ? recall_slots : 64U;
+    // Default window is wide enough that a peak sitting a few pages early still covers the
+    // document it points at; the backoff below keeps it symmetric around that peak.
+    const std::uint32_t want = recall_slots != 0 ? recall_slots : 112U;
     const std::uint32_t slots = std::min(want, mapped - sink_pages);
     // Evict-then-fill, and in this order: the destination slots hold real window tokens at this
     // instant (the slide just shifted the tail down into them), so index those bytes under their
@@ -1738,10 +1740,11 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         if (!ranked.empty()) {
             static const std::uint32_t backoff = [] {
                 const char* env = std::getenv("NINFER_KV_RECALL_BACKOFF");
-                return env != nullptr ? static_cast<std::uint32_t>(std::atoi(env)) : 8U;
+                return env != nullptr ? static_cast<std::uint32_t>(std::atoi(env)) : 0U;
             }();
             const std::uint32_t peak  = ranked.front().absolute_page;
-            const std::uint32_t start = peak > backoff ? peak - backoff : 0U;
+            const std::uint32_t shift = backoff != 0 ? backoff : static_cast<std::uint32_t>(slots) / 2U;
+            const std::uint32_t start = peak > shift ? peak - shift : 0U;
             const std::vector<KVArchive::RecallPage> run =
                 archive->recall_pages(start * kPagedKVPageSize, static_cast<std::uint32_t>(slots));
             sources.assign(run.begin(), run.end());
