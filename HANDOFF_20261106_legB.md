@@ -195,3 +195,37 @@ set NINFER_KV_RETRIEVE_TRACE=1
 set NINFER_WINDOW_TRACE=1
 python probe_rebuilt\run_capture.py build\infer_mini_nordc.exe <model> --tasks tasks_needle_mid_q.txt --ctx 262144 --max-new 16 --kv rk4v4-e8
 ```
+
+### 10.1 续：选块已经找对了，真正的问题是**召回时机**
+
+按 (层, kv head) 分开打分（64 个单元各自 z-score 后取最大），不再把 16 层 4 头平均成一团：
+
+```
+[kv-unit] top page per (layer,head): 0:760 1:760 ... (64 个单元全部指向 760)
+[kv-rank] selected 64 pages range [327,1278] needle_hits=1
+[kv-rank] needle zone best: #35 773 #69 771 #96 769     # 之前是 #322
+```
+
+needle 区从 #322 提到 **#35**，峰值页 760 距离答案所在区间（768–800）只差 8 页。改成
+"以峰值为中心取一段连续页"、再回退 `NINFER_KV_RECALL_BACKOFF` 页之后，`[kv-recall]` 打出的
+源 token 与 W3-b 手工成功的那次**完全一致**：`112 pages from token 45056`。
+
+**但答案是错的**（`99143 ... 95761 443 669 24312 ...`），而同一份页、同一份二进制，只要把
+`NINFER_KV_RETRIEVE` 关掉、改用 `NINFER_KV_RECALL_TOKEN=45056`，答案就**逐 token 正确**
+（`45 669 24312 10846 8006 5434 12 19 19 22 16 248046`）。这就是一次干净的对照实验：
+
+| 配置 | 召回页 | 召回时机 | 结果 |
+|---|---|---|---|
+| 手填 token（`NINFER_KV_RETRIEVE` 关） | 45056 起 112 页 | **第一次滑移时**（prefill 期间） | 正确 |
+| 自动选块（`NINFER_KV_RETRIEVE=1`） | 45056 起 112 页 | **prefill 结束后** | 错误 |
+
+**结论：选块已经选对了，错的是时机。** prefill 结束后才把页塞进窗口，最后一个 chunk 的注意力
+（也就是"看到问题"的那一次）已经算完了，召回的内容只来得及参与 decode。输出里那段
+`669 24312 10846 8006 5434 12 19 19` 正好是正确答案的中段，说明召回页确实被 decode 看到了，
+只是慢了一步。
+
+### 下一步：召回后重放最后一个 chunk
+
+要真正生效，需要在 prefill 结束、召回完成之后**把最后一个 chunk 再跑一遍**（`prefill_chunk`
+对同一段 `full_ids` 的第二次调用即可；该 chunk 的 K/V 已经写过，重算只是让它带着召回页重新
+参加一次注意力）。否则无论选块多准，问题那一次前向都看不到它。
