@@ -1443,6 +1443,27 @@ std::uint32_t kv_window_sink_tokens() {
     }();
     return value;
 }
+
+// Leg B / kvmem W3-b: how many of the oldest tail pages are handed over to recalled blocks. The
+// region sits directly above the pinned sink, so it is the first thing the next slide would drop.
+std::uint32_t kv_window_recall_pages() {
+    static const std::uint32_t value = [] {
+        const char* env         = std::getenv("NINFER_KV_RECALL_PAGES");
+        const unsigned long raw = env != nullptr ? std::strtoul(env, nullptr, 10) : 0UL;
+        return static_cast<std::uint32_t>(raw);
+    }();
+    return value;
+}
+
+// True once a recalled block actually landed in the oldest tail slots: from then on those slots
+// hold a distant range and the slide path must not index them under window coordinates. Before the
+// first swap they are ordinary recent context and have to be archived like everything else.
+bool g_kv_recall_armed = false;
+
+// Highest absolute token the recall path has already indexed. Each swap re-archives the slots it is
+// about to overwrite, and consecutive slides shift those slots by only a few pages, so without this
+// high-water mark the same 100+ pages would be copied to host on every single slide.
+std::uint32_t g_kv_archive_watermark = 0;
 }  // namespace
 
 void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
@@ -1511,6 +1532,7 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
     const std::uint32_t desired_base =
         ((needed + kPagedKVPageSize - 1U) / kPagedKVPageSize) * kPagedKVPageSize;
     const std::uint32_t current_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    bool slid                        = false;
     if (desired_base > current_base) {
         const std::uint32_t sink_pages = std::min<std::uint32_t>(
             kv_window_sink_tokens() / kPagedKVPageSize,
@@ -1523,18 +1545,29 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         // accumulates exactly the tokens slid off that tail, so the first dropped slot holds
         // absolute token sink_pages * kPagedKVPageSize + current_base.
         if (KVArchive* archive = KVArchive::instance()) {
+            // W3-b: slots [sink, sink + recall) are the recall destination, so once a swap has
+            // landed there they hold a distant range and must not be indexed under this window's
+            // coordinates. recall_into_tail archives the same slots under their real labels right
+            // before it overwrites them, so no token is lost by this exclusion.
+            const std::uint32_t skip_pages =
+                g_kv_recall_armed ? std::min(kv_window_recall_pages(), drop_pages) : 0U;
+            const std::uint32_t first_page  = sink_pages + skip_pages;
+            const std::uint32_t final_page  = sink_pages + drop_pages;
             const std::uint32_t first_absolute =
-                current_base + sink_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+                current_base + first_page * static_cast<std::uint32_t>(kPagedKVPageSize);
             std::vector<DeviceKVPageHandle> dropped;
-            dropped.reserve(drop_pages);
-            for (std::uint32_t page = sink_pages; page < sink_pages + drop_pages; ++page) {
+            dropped.reserve(drop_pages - skip_pages);
+            for (std::uint32_t page = first_page; page < final_page; ++page) {
                 dropped.push_back(text_kv_addresses->physical_page(sequence.kv->text, page));
             }
-            archive->archive(text_kv_pages->physical_pool(), dropped, first_absolute,
-                             device.stream);
+            if (!dropped.empty()) {
+                archive->archive(text_kv_pages->physical_pool(), dropped, first_absolute,
+                                 device.stream);
+            }
         }
         text_kv_addresses->slide_prefix_pages(
             sequence.kv->text, drop_pages, device.stream, sink_pages);
+        slid = true;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
             std::fprintf(stderr, "[win] slide -> base=%u (abs_end=%u) frontier=%u\n",
                          text_kv_addresses->window_base_tokens(sequence.kv->text), absolute_end,
@@ -1552,6 +1585,82 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
     // the freed pages, so the next chunk can materialize them again.
     text_kv_addresses->ensure_mapped_to_tokens(
         sequence.kv->text, absolute_end > shift ? absolute_end - shift : 0U, device.stream);
+    if (slid) { recall_into_tail(sequence); }
+}
+
+// Leg B / kvmem W3-b: put an archived block back into the oldest tail slots.
+//
+// The slots right above the pinned sink hold the oldest resident tokens, which are exactly the
+// pages the NEXT slide would drop. Swapping them for a distant archived block therefore costs only
+// context that was already destined for eviction, while the attention mask stays satisfied: the
+// kernel derives causality from the slot map, and identity ordering already reads "older than the
+// query" for every slot below the frontier. The recalled K rows were rotated with their TRUE
+// absolute positions at write time, so the scores are the full-context ones -- the slot index only
+// decides visibility, not the rotation.
+void ProgramImpl::recall_into_tail(SequenceState& sequence) {
+    static const std::uint32_t recall_first_token = [] {
+        const char* env = std::getenv("NINFER_KV_RECALL_TOKEN");
+        return env != nullptr ? static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10)) : 0U;
+    }();
+    static const std::uint32_t recall_slots = [] {
+        const char* env = std::getenv("NINFER_KV_RECALL_PAGES");
+        return env != nullptr ? static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10)) : 0U;
+    }();
+    if (recall_slots == 0) { return; }
+    KVArchive* archive = KVArchive::instance();
+    if (archive == nullptr) { return; }
+    const std::uint32_t sink_pages = std::min<std::uint32_t>(
+        kv_window_sink_tokens() / kPagedKVPageSize,
+        text_kv_addresses->entitlement(sequence.kv->text));
+    const std::uint32_t mapped = text_kv_addresses->mapped_pages(sequence.kv->text);
+    if (mapped <= sink_pages) { return; }
+    const std::uint32_t slots = std::min(recall_slots, mapped - sink_pages);
+    // Evict-then-fill, and in this order: the destination slots hold real window tokens at this
+    // instant (the slide just shifted the tail down into them), so index those bytes under their
+    // true absolute positions BEFORE overwriting them. Without this the archive would freeze at the
+    // first swap: once a slot holds recalled data the slide path has to skip it, so anything it
+    // displaced here could never be reached again.
+    //
+    // The archiving has to happen BEFORE the recall sources are resolved: allocating can evict the
+    // oldest archive blocks, and a view into a freed allocation is exactly what makes copy_from_host
+    // fail with "Paged KV H2D geometry or extent is inconsistent". Resolving afterwards simply
+    // returns nothing if the target block got evicted, which leaves the window untouched.
+    const std::uint32_t base_now = text_kv_addresses->window_base_tokens(sequence.kv->text);
+    const std::uint32_t dest_first =
+        base_now + sink_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t page_bytes = static_cast<std::uint32_t>(kPagedKVPageSize);
+    std::vector<DeviceKVPageHandle> evicted;
+    std::uint32_t first_new = 0;
+    for (; first_new < slots; ++first_new) {
+        if (dest_first + first_new * page_bytes >= g_kv_archive_watermark) { break; }
+    }
+    evicted.reserve(slots - first_new);
+    for (std::uint32_t index = first_new; index < slots; ++index) {
+        evicted.push_back(text_kv_addresses->physical_page(sequence.kv->text, sink_pages + index));
+    }
+    if (!evicted.empty()) {
+        archive->archive(text_kv_pages->physical_pool(), evicted,
+                         dest_first + first_new * page_bytes, device.stream);
+        g_kv_archive_watermark = dest_first + slots * page_bytes;
+    }
+    const std::vector<KVArchive::RecallPage> sources =
+        archive->recall_pages(recall_first_token, slots);
+    if (sources.empty()) { return; }
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        const DeviceKVPageHandle destination =
+            text_kv_addresses->physical_page(sequence.kv->text, sink_pages + index);
+        text_kv_pages->physical_pool().copy_from_host(
+            sources[index].source, std::span<const DeviceKVPageHandle>(&destination, 1),
+            device.stream);
+    }
+    g_kv_recall_armed = true;
+    if (std::getenv("NINFER_KV_ARCHIVE_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "[kv-recall] %zu pages from token %u -> slots [%u,%zu) (mapped %u)\n",
+                     sources.size(), sources.front().absolute_token, sink_pages,
+                     static_cast<std::size_t>(sink_pages) + sources.size(), mapped);
+        std::fflush(stderr);
+    }
 }
 
 void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,

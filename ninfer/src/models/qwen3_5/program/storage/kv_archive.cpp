@@ -133,4 +133,35 @@ void KVArchive::archive(const DeviceKVPagePool& pool, std::span<const DeviceKVPa
 
 KVArchiveStats KVArchive::stats() const noexcept { return stats_; }
 
+std::vector<KVArchive::RecallPage> KVArchive::recall_pages(std::uint32_t first_absolute_token,
+                                                           std::uint32_t page_count) const {
+    std::vector<RecallPage> pages;
+    if (arena_ == nullptr || !layout_.has_value() || page_count == 0 || blocks_.empty()) {
+        return pages;
+    }
+    const std::uint32_t page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    pages.reserve(page_count);
+    for (std::uint32_t index = 0; index < page_count; ++index) {
+        const std::uint32_t token = first_absolute_token + index * page_size;
+        const Block* owner        = nullptr;
+        std::uint32_t offset       = 0;
+        // Blocks are appended in slide order and never reshuffled, so a linear scan from the newest
+        // end finds the freshest copy of a range that was archived twice.
+        for (auto block = blocks_.rbegin(); block != blocks_.rend(); ++block) {
+            const std::uint32_t span = block->pages * page_size;
+            if (token >= block->begin_token && token < block->begin_token + span) {
+                owner  = &*block;
+                offset = (token - block->begin_token) / page_size;
+                break;
+            }
+        }
+        if (owner == nullptr) { break; }
+        RecallPage page;
+        page.source         = arena_->view(owner->allocation).subview(offset, 1);
+        page.absolute_token = token;
+        pages.push_back(page);
+    }
+    return pages;
+}
+
 }  // namespace ninfer::models::qwen3_5::detail

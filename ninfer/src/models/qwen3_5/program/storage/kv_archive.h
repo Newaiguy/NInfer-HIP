@@ -57,6 +57,19 @@ public:
 
     [[nodiscard]] const std::vector<Block>& blocks() const noexcept { return blocks_; }
 
+    // One page of archived KV, addressed by its true absolute token range.
+    struct RecallPage {
+        HostKVAllocationConstView source;
+        std::uint32_t absolute_token = 0;
+    };
+
+    // Leg B / kvmem W3-b: resolve `page_count` page-aligned pages starting at `first_absolute_token`
+    // to pinned sources that can be copied straight back into device slots. Pages whose range is not
+    // (or no longer) archived are skipped, so the result can be shorter than requested. The caller
+    // must keep the addresses stable: arena blocks are only freed by FIFO eviction.
+    [[nodiscard]] std::vector<RecallPage> recall_pages(std::uint32_t first_absolute_token,
+                                                       std::uint32_t page_count) const;
+
 private:
     [[nodiscard]] bool ensure_arena(const HostKVPageLayout& layout) noexcept;
 
