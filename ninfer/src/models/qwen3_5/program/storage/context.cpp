@@ -1551,8 +1551,17 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
             // before it overwrites them, so no token is lost by this exclusion.
             const std::uint32_t skip_pages =
                 g_kv_recall_armed ? std::min(kv_window_recall_pages(), drop_pages) : 0U;
-            const std::uint32_t first_page  = sink_pages + skip_pages;
-            const std::uint32_t final_page  = sink_pages + drop_pages;
+            // The swap path re-indexes the slots it overwrites, so a block can already have been
+            // written for part of what this slide is dropping. Everything strictly below the
+            // high-water mark is indexed as a contiguous prefix, so dropping that leading run keeps
+            // the index monotonic instead of appending a duplicate of the same tokens.
+            std::uint32_t first_page = sink_pages + skip_pages;
+            const std::uint32_t final_page = sink_pages + drop_pages;
+            while (first_page < final_page &&
+                   current_base + first_page * static_cast<std::uint32_t>(kPagedKVPageSize) <
+                       g_kv_archive_watermark) {
+                ++first_page;
+            }
             const std::uint32_t first_absolute =
                 current_base + first_page * static_cast<std::uint32_t>(kPagedKVPageSize);
             std::vector<DeviceKVPageHandle> dropped;
@@ -1563,6 +1572,8 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
             if (!dropped.empty()) {
                 archive->archive(text_kv_pages->physical_pool(), dropped, first_absolute,
                                  device.stream);
+                g_kv_archive_watermark =
+                    current_base + final_page * static_cast<std::uint32_t>(kPagedKVPageSize);
             }
         }
         text_kv_addresses->slide_prefix_pages(
