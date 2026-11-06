@@ -86,3 +86,35 @@ HEAD = `95ee41a`（工作树干净）。默认路径 GATE PASS：8K decode 35.18
 换入用 `DeviceKVPagePool::copy_from_host(HostKVAllocationConstView, span<const DeviceKVPageHandle>, stream)`
 （`paged_kv_cache.cpp:636`），目标槽位要新分配逻辑页、重发 `tables_->publish`，并让
 `ScopedKeyPositionMap` 发布**真实的**槽位→位置映射（不再是单调 identity）。
+
+## 10. W3-b 换入（召回）已落地并验收
+
+提交 a98f832。开关默认关，不影响既有路径。
+
+**做法**：滑移后把槽位 [sink_pages, sink_pages+n) 让给一个归档块。这批槽位正是下一次滑移会丢掉的那批页，所以容量代价为零。内核本来就按槽位映射判因果性，而归档的 K 在写入时已按**真实绝对位置**做过 RoPE，所以召回块的注意力分数等于全上下文里的分数——槽位号只决定可见性，不改旋转。因此**没有改内核、没有改 key_pos_map、没有改页表**，只做 H2D。
+
+**两个真 bug（都是顺序问题）**：
+1. 归档在第一次换入后冻结。slide 路径会跳过召回区（换入后那里放的是异地 range），而 skip == drop 使该路径什么都不归档，换入本身也没索引它顶掉的内容。改为**先驱逐再填充**：换入前把目标槽位按真实绝对标签归档，并加 high-water mark 防止连续滑移重复拷同样的 100+ 页（否则每次 128 MB、77 次 ≈ 10 GB 白拷）。
+2. error: Paged KV H2D geometry or extent is inconsistent，在第一次 arena 驱逐时出现。
+ecall_pages() 在 rchive(evicted) **之前**解析 host 视图，而那次归档恰好释放并复用同一批分配 → 悬垂视图。改为归档之后再解析来源；目标块若已被驱逐就返回空、窗口保持原样。
+
+**验收（98k token 文档，needle 在约 50%）**：窗口 20480 + sink 2048。
+- 不召回：99143 96483 96622 95726 97374 106309 95761 4960 5692 220 15 248046（答不出）
+- 从 token 45056 召回 112 页：45 669 24312 10846 8006 5434 12 19 19 22 16 248046 —— 与 needle 常驻 sink 时的参考答案**逐 token 相同**
+- 对照：从错误偏移召回，输出退回不召回的结果
+- GATE PASS：8k 35.36 / 96k 24.90 / mtp 80.09，无回退
+
+**跑法**：
+`
+set NINFER_RESIDENT_TOKENS=20480
+set NINFER_SINK_TOKENS=2048
+set NINFER_KV_ARCHIVE=1
+set NINFER_KV_ARCHIVE_MIB=4096
+set NINFER_KV_RECALL_PAGES=112
+set NINFER_KV_RECALL_TOKEN=45056
+python probe_rebuilt\run_capture.py build\infer_mini_nordc.exe <model> --tasks tasks_needle_mid_q.txt --ctx 262144 --max-new 16 --kv rk4v4-e8
+`
+任务文件 	asks_needle_mid_q.txt：needle 移到文档中部（字符偏移 202443，约 token 49120），尾部只留口令问题。	asks_needle_mid_txt.txt 无 ###ID 头，会被解析成 	asks: 0，别用。
+
+**下一步（W4）**：把 NINFER_KV_RECALL_TOKEN 这个手填区间换成自动选块——Mean-K 打分（pre-RoPE K 块均值 × 注意力层 × query head → 页维 softmax → 跨层/头平均 → top 块）。KVArchive::blocks() 已给出 {allocation, begin_token, pages}，
+ecall_pages(first, count) 已能按绝对 token 取页，接口够用。
