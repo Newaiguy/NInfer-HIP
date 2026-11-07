@@ -1,4 +1,4 @@
-﻿#include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/storage/kv_archive.h"
 #include "models/qwen3_5/program/storage/kv_retrieval.h"
@@ -1450,7 +1450,10 @@ std::uint32_t kv_window_sink_tokens() {
 std::uint32_t kv_window_recall_pages() {
     static const std::uint32_t value = [] {
         const char* env         = std::getenv("NINFER_KV_RECALL_PAGES");
-        const unsigned long raw = env != nullptr ? std::strtoul(env, nullptr, 10) : 0UL;
+        // 112 pages (7168 tokens) is the validated default: the recall region must be at least as
+        // wide as the block the multi-peak selector hands back, otherwise the slide path stops
+        // skipping it and archives recalled pages as if they were recent window tokens.
+        const unsigned long raw = env != nullptr ? std::strtoul(env, nullptr, 10) : 112UL;
         return static_cast<std::uint32_t>(raw);
     }();
     return value;

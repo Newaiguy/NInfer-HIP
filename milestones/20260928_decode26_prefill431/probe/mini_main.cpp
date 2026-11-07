@@ -588,16 +588,29 @@ int main(int argc, char** argv) {
             else if (kv == "q4_0") options.kv_cache = KvCacheStorage::Q4_0;
         }
         else if (a == "--resident-tokens" || a == "--sink-tokens" ||
-                 a == "--archive-mib" || a == "--kv-retrieval") {
+                 a == "--archive-mib" || a == "--kv-retrieval" ||
+                 a == "--kv-recall-pages") {
             // Window/archival knobs are read straight from the environment deep inside the memory
             // planner, so the flags publish them there instead of threading options through.
             const std::string v    = next();
-            const char* env_name   = a == "--resident-tokens" ? "NINFER_RESIDENT_TOKENS"
-                                   : a == "--sink-tokens"     ? "NINFER_SINK_TOKENS"
-                                   : a == "--archive-mib"     ? "NINFER_KV_ARCHIVE_MIB"
-                                                              : "NINFER_KV_RETRIEVE";
+            const char* env_name   = a == "--resident-tokens"   ? "NINFER_RESIDENT_TOKENS"
+                                   : a == "--sink-tokens"       ? "NINFER_SINK_TOKENS"
+                                   : a == "--archive-mib"       ? "NINFER_KV_ARCHIVE_MIB"
+                                   : a == "--kv-recall-pages"   ? "NINFER_KV_RECALL_PAGES"
+                                                                : "NINFER_KV_RETRIEVE";
             _putenv_s(env_name, v.c_str());
             if (a == "--archive-mib") { _putenv_s("NINFER_KV_ARCHIVE", "1"); }
+            if (a == "--kv-retrieval") {
+                _putenv_s("NINFER_KV_ARCHIVE", "1");
+                // Tier the spill arena off the resident window unless the user picked a size.
+                if (std::getenv("NINFER_KV_ARCHIVE_MIB") == nullptr) {
+                    const char* resident = std::getenv("NINFER_RESIDENT_TOKENS");
+                    const long long tokens = resident != nullptr ? std::atoll(resident) : 20480LL;
+                    long long mib = tokens * 2 * 17920LL / (1024LL * 1024LL);
+                    mib = mib < 1024 ? 1024 : (mib > 4096 ? 4096 : mib);
+                    _putenv_s("NINFER_KV_ARCHIVE_MIB", std::to_string(mib).c_str());
+                }
+            }
         }
         else if (a == "--no-graph") { options.use_cuda_graph = false; }
         else if (a == "--spec") {
