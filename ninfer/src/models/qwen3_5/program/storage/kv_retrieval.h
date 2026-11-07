@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -27,12 +27,16 @@ inline constexpr int kRetrievalKVHeads    = 4;
 inline constexpr int kRetrievalQueryHeads = 24;
 inline constexpr int kRetrievalHeadDim    = 256;
 inline constexpr int kRetrievalPageTokens = 64;
-inline constexpr int kRetrievalRingPages  = 512;
+// Must cover the whole resident window: a page's summary is captured while it is resident, and
+// a page that finds no free slot simply never gets scored (its archived copy stays zero, which
+// shows up as "every candidate has the same score" = 1/candidates). 1152 pages = a 65536-token
+// window plus the sink and some slack; the buffer costs 256 KB per slot on the device.
+inline constexpr int kRetrievalRingPages  = 2048;
 
 // A single mean per page dilutes a one-sentence needle to 1/64 of the summary, and the ranking
 // then measures "how typical is this page" instead of "how relevant". Each page is therefore
 // summarized at kRetrievalSubChunks resolutions and a page scores as its BEST sub-chunk.
-inline constexpr int kRetrievalSubChunks = 4;
+inline constexpr int kRetrievalSubChunks = 1;
 inline constexpr int kRetrievalSubTokens = kRetrievalPageTokens / kRetrievalSubChunks;
 
 // Bytes of one page's summary record:
@@ -40,6 +44,12 @@ inline constexpr int kRetrievalSubTokens = kRetrievalPageTokens / kRetrievalSubC
 inline constexpr std::size_t kRetrievalPageMeanBytes =
     static_cast<std::size_t>(kRetrievalSubChunks) * kRetrievalLayers * kRetrievalKVHeads *
     kRetrievalHeadDim * sizeof(std::uint16_t);
+
+// Set when recall_into_tail() actually moved archived pages into the window. The last prefill
+// chunk is replayed only in that case: the replay exists to let the newest tokens attend to the
+// recalled pages, so without a recall it would just re-run work -- and at a window that never
+// slid it re-runs it in the wrong coordinate system.
+inline bool g_kv_recall_loaded = false;
 
 struct RetrievalCandidate {
     std::uint32_t absolute_page;

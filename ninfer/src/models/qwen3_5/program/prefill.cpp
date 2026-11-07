@@ -1174,7 +1174,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // final chunk's own attention: replay it so the recalled pages are actually seen
                 // by the forward pass that reads the question.
                 static thread_local bool in_recall_replay = false;
-                if (staged.cursor == staged.prompt_tokens && !in_recall_replay &&
+                bool recall_loaded = ninfer::models::qwen3_5::detail::g_kv_recall_loaded;
+                ninfer::models::qwen3_5::detail::g_kv_recall_loaded = false;
+                if (recall_loaded && staged.cursor == staged.prompt_tokens && !in_recall_replay &&
                     ninfer::models::qwen3_5::detail::KVRetrieval::instance() != nullptr &&
                     (std::getenv("NINFER_KV_REPLAY") == nullptr ||
                      std::getenv("NINFER_KV_REPLAY")[0] != '0')) {

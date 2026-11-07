@@ -1,4 +1,4 @@
-#include "models/qwen3_5/program/program_impl.h"
+﻿#include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/storage/kv_archive.h"
 #include "models/qwen3_5/program/storage/kv_retrieval.h"
@@ -1657,7 +1657,19 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
     // Default window is wide enough that a peak sitting a few pages early still covers the
     // document it points at; the backoff below keeps it symmetric around that peak.
     const std::uint32_t want = recall_slots != 0 ? recall_slots : 112U;
-    const std::uint32_t slots = std::min(want, mapped - sink_pages);
+    // Never recall more pages than the archive actually holds: a window wider than the archived
+    // set would overwrite live KV with pages that were never stored, which shows up as a window
+    // that suddenly answers nonsense while every trace line still looks healthy.
+    const std::uint32_t archived = static_cast<std::uint32_t>(archive->stats().pages);
+    const std::uint32_t slots    = std::min({want, mapped - sink_pages, archived});
+    if (slots == 0) { return; }
+    if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "[kv-recall] attempt mapped=%u sink=%u want=%u archived=%u slots=%u base=%u\n",
+                     mapped, sink_pages, want, archived, slots,
+                     text_kv_addresses->window_base_tokens(sequence.kv->text));
+        std::fflush(stderr);
+    }
     // Evict-then-fill, and in this order: the destination slots hold real window tokens at this
     // instant (the slide just shifted the tail down into them), so index those bytes under their
     // true absolute positions BEFORE overwriting them. Without this the archive would freeze at the
@@ -1738,16 +1750,23 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         // The ranker peaks near the document that holds the answer rather than exactly on it, so
         // each hit expands forward into its neighbours before the next hit is considered.
         if (!ranked.empty()) {
-            static const std::uint32_t backoff = [] {
-                const char* env = std::getenv("NINFER_KV_RECALL_BACKOFF");
-                return env != nullptr ? static_cast<std::uint32_t>(std::atoi(env)) : 0U;
-            }();
-            const std::uint32_t peak  = ranked.front().absolute_page;
-            const std::uint32_t shift = backoff != 0 ? backoff : static_cast<std::uint32_t>(slots) / 2U;
-            const std::uint32_t start = peak > shift ? peak - shift : 0U;
-            const std::vector<KVArchive::RecallPage> run =
-                archive->recall_pages(start * kPagedKVPageSize, static_cast<std::uint32_t>(slots));
-            sources.assign(run.begin(), run.end());
+            const std::uint32_t block = std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slots) / 2U);
+            std::vector<std::uint32_t> centres;
+            for (const auto& candidate : ranked) {
+                if (sources.size() >= slots) { break; }
+                const std::uint32_t page = candidate.absolute_page;
+                bool clash = false;
+                for (const std::uint32_t centre : centres) {
+                    if (page + block > centre && centre + block > page) { clash = true; break; }
+                }
+                if (clash) { continue; }
+                const std::vector<KVArchive::RecallPage> run =
+                    archive->recall_pages(page * kPagedKVPageSize, block);
+                if (run.empty()) { continue; }
+                centres.push_back(page);
+                sources.insert(sources.end(), run.begin(), run.end());
+            }
+            if (sources.size() > slots) { sources.resize(slots); }
         }
     } else {
         sources = archive->recall_pages(recall_first_token, slots);
@@ -1760,7 +1779,8 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
             sources[index].source, std::span<const DeviceKVPageHandle>(&destination, 1),
             device.stream);
     }
-    g_kv_recall_armed = true;
+    g_kv_recall_armed  = true;
+    g_kv_recall_loaded = true;
     if (std::getenv("NINFER_KV_ARCHIVE_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "[kv-recall] %zu pages from token %u -> slots [%u,%zu) (mapped %u)\n",

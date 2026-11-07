@@ -1,4 +1,4 @@
-#include "models/qwen3_5/program/storage/kv_retrieval.h"
+﻿#include "models/qwen3_5/program/storage/kv_retrieval.h"
 
 #include <cuda_bf16.h>
 
@@ -350,12 +350,16 @@ void KVRetrieval::copy_page_means(std::uint32_t first_page, std::uint32_t page_c
     // leaves the window, so the round trips are not on any hot path.
     std::vector<__nv_bfloat16> staging(static_cast<std::size_t>(page_count) * kPageStride);
     std::vector<float> sums(static_cast<std::size_t>(kPageStride));
+    std::uint32_t matched = 0;
+    std::uint32_t live_count = 0;
     for (std::uint32_t index = 0; index < page_count; ++index) {
         const std::uint32_t page = first_page + index;
         const std::uint32_t slot = page % static_cast<std::uint32_t>(kRetrievalRingPages);
         std::uint32_t tag = 0;
         KV_CHECK(cudaMemcpy(&tag, tags_ + slot, sizeof(std::uint32_t), cudaMemcpyDeviceToHost));
+        if (index == 0) { live_count = tag; }
         if (tag != page) { continue; }
+        ++matched;
         std::uint32_t sub_counts[kRetrievalSubChunks];
         KV_CHECK(cudaMemcpy(sub_counts, counts_ + slot * kRetrievalSubChunks,
                               sizeof(sub_counts), cudaMemcpyDeviceToHost));
@@ -388,8 +392,8 @@ void KVRetrieval::copy_page_means(std::uint32_t first_page, std::uint32_t page_c
                                    sizeof(__nv_bfloat16),
                                cudaMemcpyHostToDevice, stream));
     if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
-        std::fprintf(stderr, "[kv-retrieve] copied means for pages [%u,%u)\n", first_page,
-                     first_page + page_count);
+        std::fprintf(stderr, "[kv-retrieve] copied means for pages [%u,%u) matched=%u first_slot_tag=%u\n",
+                     first_page, first_page + page_count, matched, live_count);
         std::fflush(stderr);
     }
 }
@@ -437,6 +441,19 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
                              sizeof(float) * static_cast<std::size_t>(entries) * kScoreUnits,
                              cudaMemcpyDeviceToHost, stream));
     KV_CHECK(cudaStreamSynchronize(stream));
+    if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+        std::size_t nonzero = 0;
+        for (int index = 0; index < entries; ++index) {
+            float peak = 0.0F;
+            for (int unit = 0; unit < kScoreUnits; ++unit) {
+                peak = std::max(
+                    peak, std::fabs(raw[static_cast<std::size_t>(index) * kScoreUnits + unit]));
+            }
+            if (peak > 0.0F) { ++nonzero; }
+        }
+        std::fprintf(stderr, "[kv-rank] nonzero=%zu/%d\n", nonzero, entries);
+        std::fflush(stderr);
+    }
     KV_CHECK(cudaFree(device_scores));
     KV_CHECK(cudaFree(device_mean));
     KV_CHECK(cudaFree(const_cast<__nv_bfloat16**>(device_pointers)));
@@ -444,6 +461,7 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
     // Every layer votes with the same weight: raw cosines are not comparable between layers, so
     // each layer's scores are standardised across the candidates before they are averaged. Without
     // this the layer with the widest dynamic range decides the ranking on its own.
+    std::vector<float> unit_sums(static_cast<std::size_t>(entries), 0.0F);
     for (int unit = 0; unit < kScoreUnits; ++unit) {
         float mean = 0.0F;
         for (int index = 0; index < entries; ++index) {
@@ -458,6 +476,7 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
         const float deviation = std::sqrt(variance / static_cast<float>(entries)) + 1.0e-9F;
         for (int index = 0; index < entries; ++index) {
             const float z = (raw[static_cast<std::size_t>(index) * kScoreUnits + unit] - mean) / deviation;
+            unit_sums[static_cast<std::size_t>(index)] += z;
             float& slot   = scores[static_cast<std::size_t>(index)];
             if (unit == 0 || z > slot) { slot = z; }
         }
@@ -475,6 +494,55 @@ std::vector<RetrievalCandidate> KVRetrieval::rank(const std::vector<const void*>
             std::fprintf(stderr, " %d:%u", unit, absolute_pages[static_cast<std::size_t>(best)]);
         }
         std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+
+    if (const char* agg = std::getenv("NINFER_KV_AGG"); agg == nullptr || agg[0] != 'x') {
+        for (int index = 0; index < entries; ++index) {
+            scores[static_cast<std::size_t>(index)] =
+                unit_sums[static_cast<std::size_t>(index)] / static_cast<float>(kScoreUnits);
+        }
+    }
+    if (const char* detrend = std::getenv("NINFER_KV_DETREND"); detrend != nullptr && detrend[0] == '1') {
+        std::vector<float> trend(static_cast<std::size_t>(entries), 0.0F);
+        constexpr std::uint32_t kBand = 64;
+        for (int index = 0; index < entries; ++index) {
+            const std::uint32_t page = absolute_pages[static_cast<std::size_t>(index)];
+            float sum = 0.0F;
+            int count = 0;
+            for (int other = 0; other < entries; ++other) {
+                const std::uint32_t other_page = absolute_pages[static_cast<std::size_t>(other)];
+                const std::uint32_t distance = other_page > page ? other_page - page : page - other_page;
+                if (distance <= kBand) {
+                    sum += scores[static_cast<std::size_t>(other)];
+                    ++count;
+                }
+            }
+            trend[static_cast<std::size_t>(index)] =
+                count > 0 ? sum / static_cast<float>(count) : 0.0F;
+        }
+        for (int index = 0; index < entries; ++index) {
+            scores[static_cast<std::size_t>(index)] -= trend[static_cast<std::size_t>(index)];
+        }
+    }
+
+    if (const char* probe_env = std::getenv("NINFER_KV_PROBE_PAGE"); probe_env != nullptr) {
+        const std::uint32_t probe = static_cast<std::uint32_t>(std::atoi(probe_env));
+        int rank = 0;
+        float probe_score = 0.0F;
+        int found = 0;
+        for (int index = 0; index < entries; ++index) {
+            if (absolute_pages[static_cast<std::size_t>(index)] == probe) {
+                probe_score = scores[static_cast<std::size_t>(index)];
+                found = 1;
+                for (int other = 0; other < entries; ++other) {
+                    if (scores[static_cast<std::size_t>(other)] > probe_score) { ++rank; }
+                }
+                break;
+            }
+        }
+        std::fprintf(stderr, "[kv-probe] page=%u found=%d rank=%d z=%.6f\n", probe, found, rank,
+                     probe_score);
         std::fflush(stderr);
     }
 
