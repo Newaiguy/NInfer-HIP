@@ -1617,10 +1617,8 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
                 device.stream);
             backend_kv_addresses->slide_prefix_pages(
                 *sequence.kv->backend, drop_pages, device.stream, sink_pages);
-            // The draft cache no longer holds the dropped span. mtp_kv_valid is absolute, so a slide
-            // cannot simply subtract it; the draft state has to be rebuilt by replaying the retained
-            // tail through the MTP head.
-            sequence.mtp_kv_valid = 0;
+            // The draft rows slid with the main rows, so their compact coverage follows the same
+            // base; mtp_kv_valid stays absolute and needs no correction.
         }
         slid = true;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
