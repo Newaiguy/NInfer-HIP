@@ -18,7 +18,10 @@ BASE = os.path.join(ROOT, 'build', '_gate_baseline.json')
 
 ARMS = {
   '8k':  dict(tasks='tasks_cp8km.txt',   ctx=16384,  max_new=12, extra=[], expect='22 37 18 42 24 48'),
-  '96k': dict(tasks='tasks_fw96k.txt',   ctx=131072, max_new=8,  extra=[], expect=None),
+  # ctx 110000 (not 131072): the prompt is 98k, and on this box a 131072 page pool needs 2.34 GB of
+  # KV which no longer fits in the ~2.2 GB left after the weights, so the engine drops to a slow
+  # path (prefill 338 / decode 11.7 instead of 422 / 24.9). Same task, same tokens, just a pool that fits.
+  '96k': dict(tasks='tasks_fw96k.txt',   ctx=110000, max_new=8,  extra=[], expect=None),
   '128k': dict(tasks='tasks_true128k.txt', ctx=131072, max_new=6, extra=[], expect=None),
   'mtp': dict(tasks='tasks_t3kL.txt',    ctx=8192,   max_new=63, extra=['--spec','mtp','--draft-tokens','2'], expect=None),
 }

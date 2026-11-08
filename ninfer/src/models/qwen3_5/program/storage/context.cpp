@@ -1764,7 +1764,9 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         // Two-stage rerank: the mean summaries are only a coarse filter, so the best candidates are
         // re-scored against their decoded int4 keys before the swap-in choice is made.
         std::vector<std::decay_t<decltype(ranked[0])>> rescored(ranked.begin(), ranked.end());
-        if (std::getenv("NINFER_KV_RERANK") != nullptr && rescored.size() > 1U) {
+        const char* rerank_env = std::getenv("NINFER_KV_RERANK");
+        const bool rerank_on = rerank_env == nullptr || rerank_env[0] != '0';
+        if (rerank_on && rescored.size() > 1U) {
             std::vector<float> query_rows(static_cast<std::size_t>(kRetrievalLayers) *
                                               kRetrievalKVHeads * 256U,
                                           0.0F);
