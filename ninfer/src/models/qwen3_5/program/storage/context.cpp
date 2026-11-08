@@ -1951,7 +1951,8 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
     }
     // Resident-window mode: the address space is addressed in compact coordinates, so the committed
     // frontier must be expressed relative to the window base (absolute positions stay untouched).
-    std::uint32_t main_frontier = main_tokens;
+    std::uint32_t main_frontier    = main_tokens;
+    std::uint32_t backend_frontier = backend_tokens;
     static const bool resident_windowed = [] {
         const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
         return env != nullptr && env[0] != '\0';
@@ -1963,10 +1964,19 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
         main_frontier = main_tokens > g_ninfer_kv_window_base_tokens
                             ? main_tokens - g_ninfer_kv_window_base_tokens
                             : 0U;
+        if (sequence.kv->backend && backend_tokens != 0) {
+            backend_frontier = backend_tokens > g_ninfer_kv_window_base_tokens
+                                   ? backend_tokens - g_ninfer_kv_window_base_tokens
+                                   : 0U;
+            const std::uint32_t backend_capacity =
+                backend_kv_addresses->entitlement(*sequence.kv->backend) *
+                static_cast<std::uint32_t>(kPagedKVPageSize);
+            if (backend_frontier > backend_capacity) { backend_frontier = backend_capacity; }
+        }
     }
     text_kv_addresses->commit_frontier(sequence.kv->text, main_frontier);
     if (sequence.kv->backend) {
-        backend_kv_addresses->commit_frontier(*sequence.kv->backend, backend_tokens);
+        backend_kv_addresses->commit_frontier(*sequence.kv->backend, backend_frontier);
     }
 }
 
