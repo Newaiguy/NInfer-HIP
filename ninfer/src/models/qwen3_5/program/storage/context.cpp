@@ -1761,6 +1761,48 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
             }
             std::fflush(stderr);
         }
+        // Two-stage rerank: the mean summaries are only a coarse filter, so the best candidates are
+        // re-scored against their decoded int4 keys before the swap-in choice is made.
+        std::vector<std::decay_t<decltype(ranked[0])>> rescored(ranked.begin(), ranked.end());
+        if (std::getenv("NINFER_KV_RERANK") != nullptr && rescored.size() > 1U) {
+            std::vector<float> query_rows(static_cast<std::size_t>(kRetrievalLayers) *
+                                              kRetrievalKVHeads * 256U,
+                                          0.0F);
+            retrieval->export_query(query_rows.data(), device.stream);
+            std::unordered_map<std::uint32_t, const void*> bytes_of_page;
+            for (const auto& source : sources) {
+                bytes_of_page.emplace(source.absolute_token / kPagedKVPageSize, source.source.data());
+            }
+            const std::size_t limit = std::min<std::size_t>(rescored.size(), 256U);
+            for (std::size_t index = 0; index < limit; ++index) {
+                const auto found = bytes_of_page.find(rescored[index].absolute_page);
+                if (found != bytes_of_page.end()) {
+                    rescored[index].score =
+                        KVRetrieval::score_page_keys(found->second, query_rows.data());
+                }
+            }
+            std::stable_sort(rescored.begin(), rescored.begin() + static_cast<std::ptrdiff_t>(limit),
+                             [](const auto& lhs, const auto& rhs) { return lhs.score > rhs.score; });
+            if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-refine] top3:");
+                for (std::size_t index = 0; index < limit && index < 3U; ++index) {
+                    std::fprintf(stderr, " %u@%.5f", rescored[index].absolute_page,
+                                 static_cast<double>(rescored[index].score));
+                }
+                if (const char* probe_env = std::getenv("NINFER_KV_PROBE_PAGE");
+                    probe_env != nullptr) {
+                    const std::uint32_t probe = static_cast<std::uint32_t>(std::atoi(probe_env));
+                    for (std::size_t index = 0; index < limit; ++index) {
+                        if (rescored[index].absolute_page != probe) { continue; }
+                        std::fprintf(stderr, " | probe=%u rank=%zu score=%.5f", probe, index,
+                                     static_cast<double>(rescored[index].score));
+                        break;
+                    }
+                }
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+            }
+        }
         if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
             const KVArchiveStats archive_stats = archive->stats();
             std::fprintf(stderr, "[kv-rank] blocks=%llu pages=%llu evicted=%llu candidates=%zu top:",
@@ -1806,7 +1848,7 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
                 std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slots) / divisor);
             std::vector<std::uint32_t> centres;
             std::vector<std::uint32_t> taken;
-            for (const auto& candidate : ranked) {
+            for (const auto& candidate : rescored) {
                 if (sources.size() >= slots) { break; }
                 const std::uint32_t page = candidate.absolute_page;
                 bool already = false;
@@ -1828,7 +1870,7 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
             // second peak sitting outside every block still gets pulled in.
             const char* fill_env = std::getenv("NINFER_KV_RECALL_FILL");
             const bool fill_extra = fill_env == nullptr || fill_env[0] != '0';
-            for (const auto& candidate : ranked) {
+            for (const auto& candidate : rescored) {
                 if (!fill_extra || sources.size() >= slots) { break; }
                 const std::uint32_t page = candidate.absolute_page;
                 bool covered = false;

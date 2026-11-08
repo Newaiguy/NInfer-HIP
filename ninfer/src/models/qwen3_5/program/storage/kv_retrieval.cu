@@ -389,6 +389,101 @@ void KVRetrieval::freeze_query(cudaStream_t stream) {
     }
 }
 
+namespace {
+
+// Host mirror of ops::normalized_hadamard_d256_inplace: lane l owns dims l+32*r, the five XOR
+// stages run across lanes, then the three column stages run inside each lane, then 2^-4.
+void hadamard_d256_host(const float* source, float* destination) {
+    float lanes[32][8];
+    for (int lane = 0; lane < 32; ++lane) {
+        for (int r = 0; r < 8; ++r) { lanes[lane][r] = source[lane + 32 * r]; }
+    }
+    for (int stride = 1; stride <= 16; stride <<= 1) {
+        float next[32][8];
+        for (int lane = 0; lane < 32; ++lane) {
+            const int peer_lane = lane ^ stride;
+            for (int r = 0; r < 8; ++r) {
+                const float value  = lanes[lane][r];
+                const float peer   = lanes[peer_lane][r];
+                next[lane][r]      = (lane & stride) == 0 ? value + peer : peer - value;
+            }
+        }
+        std::memcpy(lanes, next, sizeof(lanes));
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        for (int span = 1; span < 8; span <<= 1) {
+            for (int base = 0; base < 8; base += 2 * span) {
+                for (int offset = 0; offset < span; ++offset) {
+                    const float low  = lanes[lane][base + offset];
+                    const float high = lanes[lane][base + offset + span];
+                    lanes[lane][base + offset]      = low + high;
+                    lanes[lane][base + offset + span] = low - high;
+                }
+            }
+        }
+    }
+    for (int lane = 0; lane < 32; ++lane) {
+        for (int r = 0; r < 8; ++r) {
+            destination[lane + 32 * r] = lanes[lane][r] * 0x1p-4f;
+        }
+    }
+}
+
+}  // namespace
+
+float KVRetrieval::score_page_keys(const void* page_bytes, const float* query_rows) {
+    if (page_bytes == nullptr || query_rows == nullptr) { return -1.0e30F; }
+    const auto* page = static_cast<const std::byte*>(page_bytes);
+    // Plane layout of one packed page: 16 layers of K codes (32 KB each) from 0, then 16 layers of
+    // V codes from 524288, then the K scale planes from 1048576 (2 KB per layer), then V scales.
+    constexpr std::size_t kKeyCodePlaneBytes  = 32768;
+    constexpr std::size_t kKeyScalePlaneBase  = 1048576;
+    constexpr std::size_t kKeyScalesPerLayer  = 2048;
+    const auto half_to_float = [](std::uint16_t bits) {
+        const float sign   = (bits & 0x8000U) != 0U ? -1.0F : 1.0F;
+        const int exponent = (bits >> 10) & 0x1FU;
+        const int mantissa = bits & 0x3FFU;
+        if (exponent == 0) { return sign * std::ldexp(static_cast<float>(mantissa), -24); }
+        if (exponent == 31) { return sign * 65504.0F; }
+        return sign * std::ldexp(static_cast<float>(mantissa + 1024), exponent - 25);
+    };
+    float best = -1.0e30F;
+    for (std::size_t layer = 0; layer < static_cast<std::size_t>(kRetrievalLayers); ++layer) {
+        const std::byte* layer_codes = page + layer * kKeyCodePlaneBytes;
+        const std::byte* layer_scales = page + kKeyScalePlaneBase + layer * kKeyScalesPerLayer;
+        for (std::size_t head = 0; head < static_cast<std::size_t>(kRetrievalKVHeads); ++head) {
+            float rotated[256];
+            hadamard_d256_host(query_rows + (layer * kRetrievalKVHeads + head) * 256U, rotated);
+            for (std::size_t token = 0; token < 64; ++token) {
+                const std::byte* codes = layer_codes + token * 512 + head * 128;
+                const std::byte* scale = layer_scales + token * 32 + head * 8;
+                float dot = 0.0F;
+                for (std::size_t dim = 0; dim < 256; ++dim) {
+                    std::uint16_t bits = 0;
+                    std::memcpy(&bits, scale + 2 * (dim / 64), sizeof(bits));
+                    const float group_scale = half_to_float(bits);
+                    if (!(group_scale > 0.0F)) { dot = -1.0e30F; break; }
+                    const std::uint8_t packed = static_cast<std::uint8_t>(codes[dim / 2]);
+                    const int code = ((dim & 1U) == 0U) ? (static_cast<int>(packed & 0x0FU) - 8)
+                                                        : (static_cast<int>((packed >> 4) & 0x0FU) - 8);
+                    dot += rotated[dim] * static_cast<float>(code) * group_scale;
+                }
+                if (dot > best) { best = dot; }
+            }
+        }
+    }
+    return best;
+}
+
+void KVRetrieval::export_query(float* destination, cudaStream_t stream) const {
+    if (destination == nullptr || frozen_query_ == nullptr) { return; }
+    KV_CHECK(cudaMemcpyAsync(
+        destination, frozen_query_,
+        static_cast<std::size_t>(kRetrievalLayers) * kPageElems * sizeof(float),
+        cudaMemcpyDeviceToHost, stream));
+    KV_CHECK(cudaStreamSynchronize(stream));
+}
+
 void KVRetrieval::copy_page_means(std::uint32_t first_page, std::uint32_t page_count,
                                   void* destination, cudaStream_t stream) {
     if (destination == nullptr || page_count == 0) { return; }

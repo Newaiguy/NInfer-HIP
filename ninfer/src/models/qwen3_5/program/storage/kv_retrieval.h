@@ -85,6 +85,15 @@ public:
 
     // True once the prompt is complete and freeze_query() has snapshotted the question.
     [[nodiscard]] bool prompt_complete() const noexcept { return prompt_complete_; }
+
+    // Copies the frozen query rows to `destination` laid out as [layer][kv_head][dim] floats. The
+    // two-stage rerank decodes archived keys on the host, so it needs the query on the host too.
+    void export_query(float* destination, cudaStream_t stream) const;
+
+    // Two-stage rerank: decode one archived page's int4 keys and contract them with the rotated
+    // query rows ([layer][kv_head][dim] as exported above). Mirrors the device path exactly — the
+    // stored keys are Hadamard-rotated at append time, so the query is rotated here too.
+    static float score_page_keys(const void* page_bytes, const float* query_rows);
     // Scores the given pages against the accumulated query and returns them best-first.
     // `page_means[i]` points at the 32 KB summary of `absolute_pages[i]`; the summaries live in
     // per-block device allocations, so the caller passes one pointer per page instead of a
