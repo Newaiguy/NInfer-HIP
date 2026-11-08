@@ -531,8 +531,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             }
             for (std::uint32_t j = 0; j < width; ++j) {
                 const std::uint32_t position = frontier + std::min(j, extent);
+                // RoPE is an absolute-position transform: the window only shifts the slot indices that
+                // attention scans, never the phase the keys were written with.
                 mtp_host_ingress->target_rope_positions[row * width + j] =
-                    checked_i32(position, "MTP batch RoPE position") + sequence.rope_delta;
+                    checked_i32(position, "MTP batch RoPE position") + sequence.rope_delta +
+                    static_cast<std::int32_t>(g_ninfer_kv_window_base_tokens);
             }
             mtp_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);
