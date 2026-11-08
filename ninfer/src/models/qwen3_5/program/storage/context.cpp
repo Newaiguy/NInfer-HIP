@@ -1897,12 +1897,18 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
                 const std::uint32_t left = static_cast<std::uint32_t>(slots) -
                                            static_cast<std::uint32_t>(sources.size());
                 const std::uint32_t width = std::max<std::uint32_t>(16U, std::min(block, left));
+                // Centre the block on the peak: a peak that lands a few pages past the needle would
+                // otherwise start the block at the needle and run away from it.
+                const std::uint32_t back  = block / 2U;
+                const std::uint32_t begin = page > back ? page - back : 0U;
                 const std::vector<KVArchive::RecallPage> run =
-                    archive->recall_pages(page * kPagedKVPageSize, width);
+                    archive->recall_pages(begin * kPagedKVPageSize, width);
                 if (run.empty()) { continue; }
                 centres.push_back(page);
                 sources.insert(sources.end(), run.begin(), run.end());
-                for (std::uint32_t offset = 0; offset < width; ++offset) { taken.push_back(page + offset); }
+                for (std::uint32_t offset = 0; offset < run.size(); ++offset) {
+                    taken.push_back(begin + offset);
+                }
             }
             // A small window leaves budget after the wide peaks; spend it on the next ranked pages so a
             // second peak sitting outside every block still gets pulled in.
