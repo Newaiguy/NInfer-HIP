@@ -1609,12 +1609,10 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         if (sequence.kv->backend) {
             backend_kv_addresses->slide_prefix_pages(
                 *sequence.kv->backend, drop_pages, device.stream, sink_pages);
-            // The draft cache no longer holds the dropped span, so the recorded valid frontier has to
-            // come down with it or the verify step claims coverage the cache does not have.
-            const std::uint32_t dropped = drop_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
-            sequence.mtp_kv_valid = sequence.mtp_kv_valid > dropped
-                                        ? sequence.mtp_kv_valid - dropped
-                                        : 0U;
+            // The draft cache no longer holds the dropped span. mtp_kv_valid is absolute, so a slide
+            // cannot simply subtract it; the draft state has to be rebuilt by replaying the retained
+            // tail through the MTP head.
+            sequence.mtp_kv_valid = 0;
         }
         slid = true;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
