@@ -1607,6 +1607,14 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         // The speculative cache addresses the same tokens, so it has to slide with the main cache or
         // its compact frontier goes backwards and commit_frontier rejects it.
         if (sequence.kv->backend) {
+            // The draft rows grow lazily, so they may still be narrower than the main row when a
+            // slide arrives; widen them to the same span before dropping the prefix.
+            const std::uint32_t backend_pages = std::min(
+                text_kv_addresses->mapped_pages(sequence.kv->text),
+                backend_kv_addresses->entitlement(*sequence.kv->backend));
+            backend_kv_addresses->ensure_mapped_to_tokens(
+                *sequence.kv->backend, backend_pages * static_cast<std::uint32_t>(kPagedKVPageSize),
+                device.stream);
             backend_kv_addresses->slide_prefix_pages(
                 *sequence.kv->backend, drop_pages, device.stream, sink_pages);
             // The draft cache no longer holds the dropped span. mtp_kv_valid is absolute, so a slide
