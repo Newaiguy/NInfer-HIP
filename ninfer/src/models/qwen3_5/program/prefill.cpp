@@ -1195,7 +1195,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     schedule_state.text_kv_base = staged.cursor - 1U;
                     const execution::PrefillChunkResult refresh = execution::prefill_text_chunk(
                         schedule_state, std::span<const TokenId>(staged.prompt.token_ids), 1U,
-                        std::nullopt, true);
+                        std::nullopt, false);
                     _putenv_s("NINFER_KV_DRAFT_ONLY", "");
                     timing.include(refresh.timing);
                     sequence.text_kv_valid = staged.cursor;
