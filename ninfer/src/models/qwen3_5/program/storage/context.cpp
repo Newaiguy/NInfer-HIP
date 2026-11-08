@@ -1775,6 +1775,12 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
             }
             const std::size_t limit = std::min<std::size_t>(rescored.size(), 256U);
             for (std::size_t index = 0; index < limit; ++index) {
+                // The sink pages hold the prompt template and the task statement, which match the
+                // query strongly without containing the answer; keep them out of the rerank.
+                if (rescored[index].absolute_page < 32U) {
+                    rescored[index].score = -1.0e30F;
+                    continue;
+                }
                 const auto found = bytes_of_page.find(rescored[index].absolute_page);
                 if (found != bytes_of_page.end()) {
                     rescored[index].score =

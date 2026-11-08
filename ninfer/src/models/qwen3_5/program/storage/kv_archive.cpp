@@ -53,6 +53,16 @@ bool KVArchive::ensure_arena(const HostKVPageLayout& layout) noexcept {
         const HostKVPageLayout layouts[] = {layout};
         arena_ = std::make_unique<HostKVArena>(archive_budget_bytes(), layouts);
         layout_ = layout;
+        if (std::getenv("NINFER_KV_MEANS_TRACE") != nullptr) {
+            std::fprintf(stderr, "[kv-layout] stride=%zu planes=%zu tokens=%d\n", layout.page_stride,
+                         layout.planes.size(), static_cast<int>(kPagedKVPageSize));
+            for (std::size_t index = 0; index < layout.planes.size(); ++index) {
+                std::fprintf(stderr, "[kv-plane] %zu off=%zu page=%zu head=%zu\n", index,
+                             layout.planes[index].offset, layout.planes[index].page_payload_bytes,
+                             layout.planes[index].head_payload_bytes);
+            }
+            std::fflush(stderr);
+        }
         if (trace_enabled()) {
             std::fprintf(stderr,
                          "[kv-archive] arena up: %zu MiB, page_stride=%zu, page_tokens=%d\n",

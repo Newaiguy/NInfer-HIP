@@ -434,11 +434,14 @@ void hadamard_d256_host(const float* source, float* destination) {
 float KVRetrieval::score_page_keys(const void* page_bytes, const float* query_rows) {
     if (page_bytes == nullptr || query_rows == nullptr) { return -1.0e30F; }
     const auto* page = static_cast<const std::byte*>(page_bytes);
-    // Plane layout of one packed page: 16 layers of K codes (32 KB each) from 0, then 16 layers of
-    // V codes from 524288, then the K scale planes from 1048576 (2 KB per layer), then V scales.
-    constexpr std::size_t kKeyCodePlaneBytes  = 32768;
-    constexpr std::size_t kKeyScalePlaneBase  = 1048576;
-    constexpr std::size_t kKeyScalesPerLayer  = 2048;
+    // Layout as the host page really is: per layer, K codes (32 KB), V codes (32 KB), K scales
+    // (2 KB), V scales (4 KB) — 71,680 bytes per layer, 16 layers, page_stride 1,146,880.
+    constexpr std::size_t kLayerStride      = 71680;
+    constexpr std::size_t kKeyScaleInLayer  = 65536;
+    constexpr std::size_t kKeyHeadStride    = 8192;
+    constexpr std::size_t kKeyTokenStride   = 128;
+    constexpr std::size_t kScaleHeadStride  = 512;
+    constexpr std::size_t kScaleTokenStride = 8;
     const auto half_to_float = [](std::uint16_t bits) {
         const float sign   = (bits & 0x8000U) != 0U ? -1.0F : 1.0F;
         const int exponent = (bits >> 10) & 0x1FU;
@@ -449,14 +452,14 @@ float KVRetrieval::score_page_keys(const void* page_bytes, const float* query_ro
     };
     float best = -1.0e30F;
     for (std::size_t layer = 0; layer < static_cast<std::size_t>(kRetrievalLayers); ++layer) {
-        const std::byte* layer_codes = page + layer * kKeyCodePlaneBytes;
-        const std::byte* layer_scales = page + kKeyScalePlaneBase + layer * kKeyScalesPerLayer;
+        const std::byte* layer_codes  = page + layer * kLayerStride;
+        const std::byte* layer_scales = page + layer * kLayerStride + kKeyScaleInLayer;
         for (std::size_t head = 0; head < static_cast<std::size_t>(kRetrievalKVHeads); ++head) {
             float rotated[256];
             hadamard_d256_host(query_rows + (layer * kRetrievalKVHeads + head) * 256U, rotated);
             for (std::size_t token = 0; token < 64; ++token) {
-                const std::byte* codes = layer_codes + token * 512 + head * 128;
-                const std::byte* scale = layer_scales + token * 32 + head * 8;
+                const std::byte* codes = layer_codes + head * kKeyHeadStride + token * kKeyTokenStride;
+                const std::byte* scale = layer_scales + head * kScaleHeadStride + token * kScaleTokenStride;
                 float dot = 0.0F;
                 for (std::size_t dim = 0; dim < 256; ++dim) {
                     std::uint16_t bits = 0;
