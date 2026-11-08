@@ -1189,6 +1189,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     in_recall_replay = false;
                     timing.include(replay.timing);
                     sequence.text_kv_valid = staged.cursor;
+                    // The draft rows still describe the pre-recall forward. Re-running the last
+                    // token rebuilds draft0/ar_hidden from the replayed hidden state.
+                    schedule_state.text_kv_base = staged.cursor - 1U;
+                    const execution::PrefillChunkResult refresh = execution::prefill_text_chunk(
+                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids), 1U,
+                        std::nullopt, true);
+                    timing.include(refresh.timing);
+                    sequence.text_kv_valid = staged.cursor;
                     std::fprintf(stderr, "[kv-replay] replayed %u tokens from %u\n",
                                  static_cast<unsigned>(result.processed_tokens),
                                  schedule_state.text_kv_base);
