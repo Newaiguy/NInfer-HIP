@@ -1696,6 +1696,10 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
     // recalling most of them turns the window into a copy of the document head.
     const std::uint32_t slots      = std::min({want, capacity, archived});
     if (slots == 0) { return; }
+    // A window that is still wider than what has scrolled out does not need a recall: everything
+    // is already resident, and writing recalled pages would trade live context for a copy of the
+    // document head. Skip until the archive can actually supply a full block.
+    if (archived < want) { return; }
     if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "[kv-recall] attempt #%u mapped=%u sink=%u want=%u archived=%u slots=%u base=%u\n",
