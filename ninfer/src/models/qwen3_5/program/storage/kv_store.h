@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -1843,7 +1845,18 @@ private:
     }
 
     [[nodiscard]] Address& require(KVAddressSpaceHandle handle) {
-        if (!valid(handle)) { throw std::invalid_argument("KV address-space handle is stale"); }
+        if (!valid(handle)) {
+            if (std::getenv("NINFER_KV_STALE_TRACE") != nullptr) {
+                const std::uint32_t live =
+                    handle.index_ < addresses_.size() ? addresses_[handle.index_].generation : 0U;
+                std::fprintf(stderr,
+                             "[kv-stale] index=%u size=%zu gen=%u live_gen=%u owner_ok=%d\n",
+                             handle.index_, addresses_.size(), handle.generation_, live,
+                             static_cast<int>(handle.owner_ == this));
+                std::fflush(stderr);
+            }
+            throw std::invalid_argument("KV address-space handle is stale");
+        }
         return addresses_[handle.index_];
     }
 
