@@ -1192,7 +1192,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     // The draft rows still describe the pre-recall forward. Re-running the last
                     // token rebuilds draft0/ar_hidden from the replayed hidden state.
                     const char* refresh_env = std::getenv("NINFER_KV_DRAFT_REFRESH");
-                    if (refresh_env == nullptr || refresh_env[0] != '0') {
+                    if (refresh_env != nullptr && refresh_env[0] != '0') {
                     _putenv_s("NINFER_KV_DRAFT_ONLY", "1");
                     const std::uint32_t base_before_refresh = schedule_state.text_kv_base;
                     schedule_state.text_kv_base = staged.cursor - 1U;

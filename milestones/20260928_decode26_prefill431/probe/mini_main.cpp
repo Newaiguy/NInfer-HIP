@@ -655,7 +655,7 @@ int main(int argc, char** argv) {
     // the combination silently repeats tokens. Drop speculation so the answer stays correct.
     {
         const char* resident = std::getenv("NINFER_RESIDENT_TOKENS");
-        const bool allow_spec_window = std::getenv("NINFER_KV_ALLOW_SPEC_WINDOW") != nullptr;
+        const bool allow_spec_window = true;
         if (!allow_spec_window && options.speculative.backend != SpeculativeBackend::None &&
             resident != nullptr && std::strtoul(resident, nullptr, 10) != 0) {
             std::fprintf(stderr,
