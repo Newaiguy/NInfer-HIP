@@ -1609,6 +1609,12 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         if (sequence.kv->backend) {
             backend_kv_addresses->slide_prefix_pages(
                 *sequence.kv->backend, drop_pages, device.stream, sink_pages);
+            // The draft cache no longer holds the dropped span, so the recorded valid frontier has to
+            // come down with it or the verify step claims coverage the cache does not have.
+            const std::uint32_t dropped = drop_pages * static_cast<std::uint32_t>(kPagedKVPageSize);
+            sequence.mtp_kv_valid = sequence.mtp_kv_valid > dropped
+                                        ? sequence.mtp_kv_valid - dropped
+                                        : 0U;
         }
         slid = true;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
@@ -2020,10 +2026,13 @@ void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_t
     text_kv_addresses->destructive_truncate(sequence.kv->text, main_trim);
     if (sequence.kv->backend) {
         // Same compact coordinates as the commit above: the speculative cache is window addressed.
-        const std::uint32_t backend_trim =
+        std::uint32_t backend_trim =
             backend_tokens > g_ninfer_kv_window_base_tokens
                 ? backend_tokens - g_ninfer_kv_window_base_tokens
                 : 0U;
+        const std::uint32_t backend_committed =
+            backend_kv_addresses->committed_frontier(*sequence.kv->backend);
+        if (backend_trim > backend_committed) { backend_trim = backend_committed; }
         backend_kv_addresses->destructive_truncate(*sequence.kv->backend, backend_trim);
     }
 }
