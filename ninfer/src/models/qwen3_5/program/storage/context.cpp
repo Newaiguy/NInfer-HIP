@@ -1664,6 +1664,7 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
 // absolute positions at write time, so the scores are the full-context ones -- the slot index only
 // decides visibility, not the rotation.
 void ProgramImpl::recall_into_tail(SequenceState& sequence) {
+    static thread_local std::uint32_t recall_calls = 0;
     static const std::uint32_t recall_first_token = [] {
         const char* env = std::getenv("NINFER_KV_RECALL_TOKEN");
         return env != nullptr ? static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10)) : 0U;
@@ -1697,7 +1698,8 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
     if (slots == 0) { return; }
     if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
         std::fprintf(stderr,
-                     "[kv-recall] attempt mapped=%u sink=%u want=%u archived=%u slots=%u base=%u\n",
+                     "[kv-recall] attempt #%u mapped=%u sink=%u want=%u archived=%u slots=%u base=%u\n",
+                     ++recall_calls,
                      mapped, sink_pages, want, archived, slots,
                      text_kv_addresses->window_base_tokens(sequence.kv->text));
         std::fflush(stderr);

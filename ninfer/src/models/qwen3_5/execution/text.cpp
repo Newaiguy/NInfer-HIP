@@ -539,8 +539,18 @@ PagedKVBatchLayerView windowed_mtp_view(WorkspaceArena& work_, DeviceContext& ct
     window_tables_out    = roots.tables;
     window_rows_out      = roots.rows;
     window_positions_out = roots.positions;
+    // The window kernel walks columns inside the resident row, so it needs compact positions; the
+    // appends elsewhere keep the absolute ones for RoPE.
+    Tensor window_positions = positions;
+    if (g_ninfer_kv_window_base_tokens != 0) {
+        window_positions = work_.alloc(DType::I32, {width});
+        Tensor shift     = work_.alloc(DType::I32, {1});
+        ops::set_i32_scalar(shift, -static_cast<std::int32_t>(g_ninfer_kv_window_base_tokens),
+                            ctx_.stream);
+        ops::offset_i32_positions(positions, shift, window_positions, ctx_.stream);
+    }
     ops::detail::paged_kv_window_rows_launch(
-        base.block_tables, table_rows, positions, valid_columns, 1,
+        base.block_tables, table_rows, window_positions, valid_columns, 1,
         static_cast<std::int32_t>(mtp_attention_window()), window_tables_out, window_rows_out,
         window_positions_out, ctx_.stream);
     PagedKVBatchLayerView narrowed = base;
