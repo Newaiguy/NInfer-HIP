@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -42,8 +42,8 @@ inline constexpr int kRetrievalSubTokens = kRetrievalPageTokens / kRetrievalSubC
 // Bytes of one page's summary record:
 // 4 sub-chunks x 16 layers x 4 kv heads x 256 dims of bf16.
 inline constexpr std::size_t kRetrievalPageMeanBytes =
-    static_cast<std::size_t>(kRetrievalSubChunks) * kRetrievalLayers * kRetrievalKVHeads *
-    kRetrievalHeadDim * sizeof(std::uint16_t);
+    3U * static_cast<std::size_t>(kRetrievalLayers) * kRetrievalKVHeads * kRetrievalHeadDim *
+    sizeof(std::uint16_t);
 
 // Set when recall_into_tail() actually moved archived pages into the window. The last prefill
 // chunk is replayed only in that case: the replay exists to let the newest tokens attend to the
@@ -89,7 +89,7 @@ public:
     // `page_means[i]` points at the 32 KB summary of `absolute_pages[i]`; the summaries live in
     // per-block device allocations, so the caller passes one pointer per page instead of a
     // single contiguous array.
-    std::vector<RetrievalCandidate> rank(const std::vector<const void*>& page_means,
+    std::vector<RetrievalCandidate> rank(const void* host_page_means,
                                          const std::vector<std::uint32_t>& absolute_pages,
                                          cudaStream_t stream);
 
@@ -100,6 +100,10 @@ public:
 
     // Releases the ring slot of a page that has left the window without being archived.
     void forget(std::uint32_t absolute_page, cudaStream_t stream);
+
+    // Debug helper: a rk4v4-e8 page holds packed offset-binary int4 keys, so a valid page must show
+    // nibble values centred on 8 (code 0) rather than on 0. Prints a few decoded codes for one page.
+    static void debug_scan_page_keys(const void* page_bytes, std::uint32_t absolute_page);
 
 private:
     KVRetrieval();

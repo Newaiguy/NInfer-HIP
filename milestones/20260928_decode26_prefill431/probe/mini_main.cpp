@@ -5,6 +5,7 @@
 //                        [--tasks FILE]  (###ID id / prompt lines / ###END blocks, eval batch)
 #include "ninfer/engine.h"
 #include "ninfer/types.h"
+#include "models/qwen3_5/program/storage/kv_retrieval.h"
 
 #include <cuda_runtime.h>
 
@@ -647,6 +648,30 @@ int main(int argc, char** argv) {
         else if (a == "--think-budget") { think_budget = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (a == "--seed") { seed = std::stoull(next()); have_seed = true; }
         else { prompt = a; }
+    }
+
+    // A resident KV window and speculative decoding cannot be combined yet: the verify pass
+    // assumes absolute frontiers while a windowed address space numbers its slots compactly, and
+    // the combination silently repeats tokens. Drop speculation so the answer stays correct.
+    {
+        const char* resident = std::getenv("NINFER_RESIDENT_TOKENS");
+        if (options.speculative.backend != SpeculativeBackend::None && resident != nullptr &&
+            std::strtoul(resident, nullptr, 10) != 0) {
+            std::fprintf(stderr,
+                         "[kv-window] MTP disabled: speculative verify is not window-compatible yet\n");
+            std::fflush(stderr);
+            options.speculative.backend      = SpeculativeBackend::None;
+            options.speculative.draft_tokens = 0;
+        }
+    }
+
+    // The retrieval singleton is created lazily on the first attention pass, but the archive runs
+    // from the KV window slide inside prefill, which can happen earlier. Without an instance the
+    // archived blocks get empty key summaries and every candidate ranks as "no data", so build it
+    // up front whenever retrieval was requested.
+    if (const char* retrieval = std::getenv("NINFER_KV_RETRIEVE");
+        retrieval != nullptr && std::strtoul(retrieval, nullptr, 10) != 0) {
+        ninfer::models::qwen3_5::detail::KVRetrieval::instance();
     }
 
     // AMD port: auto prefill chunk. 2048 measures +7.1% prefill at 32K and +4.1% at 65K with an

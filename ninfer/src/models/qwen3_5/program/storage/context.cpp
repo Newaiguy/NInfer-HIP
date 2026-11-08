@@ -1664,7 +1664,12 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
     // set would overwrite live KV with pages that were never stored, which shows up as a window
     // that suddenly answers nonsense while every trace line still looks healthy.
     const std::uint32_t archived = static_cast<std::uint32_t>(archive->stats().pages);
-    const std::uint32_t slots    = std::min({want, mapped - sink_pages, archived});
+    const std::uint32_t tail       = mapped > sink_pages ? mapped - sink_pages : 0U;
+    const std::uint32_t reserve    = std::max<std::uint32_t>(16U, tail / 4U);
+    const std::uint32_t capacity   = tail > reserve ? tail - reserve : 0U;
+    // Never take more than half of the archive: a short conversation stores only a few blocks, and
+    // recalling most of them turns the window into a copy of the document head.
+    const std::uint32_t slots      = std::min({want, capacity, archived});
     if (slots == 0) { return; }
     if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
         std::fprintf(stderr,
@@ -1705,18 +1710,57 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
     if (retrieval != nullptr) {
         // W4: rank every archived page against the current query instead of trusting a hand-picked
         // absolute token. Each block carries its own device mean-key record, one pointer per page.
-        std::vector<const void*> means;
+        std::vector<std::uint16_t> means;
         std::vector<std::uint32_t> pages;
+        const std::size_t mean_halves = static_cast<std::size_t>(kRetrievalPageMeanBytes) / 2U;
+        // A page can be archived twice (a range that slid out, was recalled, then slid out again).
+        // The newer copy may have been captured after its ring slot was recycled and therefore be
+        // all zeros, so keep whichever copy actually carries a summary.
+        std::unordered_map<std::uint32_t, std::size_t> slot_of_page;
         for (const KVArchive::Block& block : archive->blocks()) {
-            if (block.means == nullptr) { continue; }
+            if (block.means_host.size() < static_cast<std::size_t>(block.pages) * mean_halves) {
+                continue;
+            }
             for (std::uint32_t index = 0; index < block.pages; ++index) {
-                means.push_back(static_cast<const char*>(block.means) +
-                                static_cast<std::size_t>(index) * kRetrievalPageMeanBytes);
-                pages.push_back(block.begin_token / static_cast<std::uint32_t>(kPagedKVPageSize) +
-                                index);
+                const std::uint32_t page =
+                    block.begin_token / static_cast<std::uint32_t>(kPagedKVPageSize) + index;
+                const std::uint16_t* source = block.means_host.data() + index * mean_halves;
+                const auto found = slot_of_page.find(page);
+                if (found == slot_of_page.end()) {
+                    slot_of_page.emplace(page, pages.size());
+                    pages.push_back(page);
+                    means.insert(means.end(), source, source + mean_halves);
+                } else if (means[found->second * mean_halves] == 0U && source[0] != 0U) {
+                    std::copy(source, source + mean_halves,
+                              means.begin() + static_cast<std::ptrdiff_t>(found->second * mean_halves));
+                }
             }
         }
-        const auto ranked = retrieval->rank(means, pages, device.stream);
+        if (std::getenv("NINFER_KV_PROBE_PAGE") != nullptr) {
+            for (const KVArchive::Block& block : archive->blocks()) {
+                const std::uint16_t sample =
+                    block.means_host.size() > 2U ? block.means_host[1] : 0xFFFFU;
+                std::fprintf(stderr, "[kv-blk] begin=%u pages=%u halves=%zu sample=%u buf=%p\n",
+                             block.begin_token, block.pages, block.means_host.size(),
+                             static_cast<unsigned>(sample),
+                             static_cast<const void*>(block.means_host.data()));
+            }
+            std::fflush(stderr);
+        }
+        const auto ranked =
+            retrieval->rank(means.empty() ? nullptr : static_cast<const void*>(means.data()), pages,
+                            device.stream);
+        if (const char* probe_env = std::getenv("NINFER_KV_PROBE_PAGE"); probe_env != nullptr) {
+            const std::uint32_t probe = static_cast<std::uint32_t>(std::atoi(probe_env));
+            for (std::size_t index = 0; index < pages.size(); ++index) {
+                if (pages[index] != probe) { continue; }
+                const std::uint16_t* entry = means.data() + index * mean_halves;
+                std::fprintf(stderr, "[kv-host] page=%u index=%zu h0=%u h1=%u h2=%u\n", probe, index,
+                             static_cast<unsigned>(entry[0]), static_cast<unsigned>(entry[1]),
+                             static_cast<unsigned>(entry[2]));
+            }
+            std::fflush(stderr);
+        }
         if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
             const KVArchiveStats archive_stats = archive->stats();
             std::fprintf(stderr, "[kv-rank] blocks=%llu pages=%llu evicted=%llu candidates=%zu top:",
@@ -1753,28 +1797,76 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         // The ranker peaks near the document that holds the answer rather than exactly on it, so
         // each hit expands forward into its neighbours before the next hit is considered.
         if (!ranked.empty()) {
-            const std::uint32_t block = std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slots) / 2U);
+            const char* div_env = std::getenv("NINFER_KV_RECALL_DIV");
+            const std::uint32_t divisor =
+                div_env != nullptr ? std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(
+                                                                         std::strtoul(div_env, nullptr, 10)))
+                                   : (archived < 8U * static_cast<std::uint32_t>(slots) ? 4U : 2U);
+            const std::uint32_t block =
+                std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slots) / divisor);
             std::vector<std::uint32_t> centres;
+            std::vector<std::uint32_t> taken;
             for (const auto& candidate : ranked) {
                 if (sources.size() >= slots) { break; }
                 const std::uint32_t page = candidate.absolute_page;
-                bool clash = false;
-                for (const std::uint32_t centre : centres) {
-                    if (page + block > centre && centre + block > page) { clash = true; break; }
+                bool already = false;
+                for (const std::uint32_t done : taken) {
+                    if (done == page) { already = true; break; }
                 }
-                if (clash) { continue; }
+                if (already) { continue; }
+                const std::uint32_t left = static_cast<std::uint32_t>(slots) -
+                                           static_cast<std::uint32_t>(sources.size());
+                const std::uint32_t width = std::max<std::uint32_t>(16U, std::min(block, left));
                 const std::vector<KVArchive::RecallPage> run =
-                    archive->recall_pages(page * kPagedKVPageSize, block);
+                    archive->recall_pages(page * kPagedKVPageSize, width);
                 if (run.empty()) { continue; }
                 centres.push_back(page);
                 sources.insert(sources.end(), run.begin(), run.end());
+                for (std::uint32_t offset = 0; offset < width; ++offset) { taken.push_back(page + offset); }
+            }
+            // A small window leaves budget after the wide peaks; spend it on the next ranked pages so a
+            // second peak sitting outside every block still gets pulled in.
+            const char* fill_env = std::getenv("NINFER_KV_RECALL_FILL");
+            const bool fill_extra = fill_env == nullptr || fill_env[0] != '0';
+            for (const auto& candidate : ranked) {
+                if (!fill_extra || sources.size() >= slots) { break; }
+                const std::uint32_t page = candidate.absolute_page;
+                bool covered = false;
+                for (const std::uint32_t done : taken) {
+                    if (done == page) { covered = true; break; }
+                }
+                if (covered) { continue; }
+                const std::vector<KVArchive::RecallPage> run =
+                    archive->recall_pages(page * kPagedKVPageSize, 1);
+                if (run.empty()) { continue; }
+                taken.push_back(page);
+                sources.insert(sources.end(), run.begin(), run.end());
             }
             if (sources.size() > slots) { sources.resize(slots); }
+            if (std::getenv("NINFER_KV_RETRIEVE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-recall] pages:");
+                for (std::size_t index = 0; index < sources.size() && index < 24; ++index) {
+                    std::fprintf(stderr, " %u", sources[index].absolute_token / kPagedKVPageSize);
+                }
+                std::fprintf(stderr, " ... tail:");
+                for (std::size_t index = sources.size() > 8 ? sources.size() - 8 : 0; index < sources.size(); ++index) {
+                    std::fprintf(stderr, " %u", sources[index].absolute_token / kPagedKVPageSize);
+                }
+                std::fprintf(stderr, " (of %zu)\n", sources.size());
+                std::fflush(stderr);
+            }
         }
     } else {
         sources = archive->recall_pages(recall_first_token, slots);
     }
     if (sources.empty()) { return; }
+    if (std::getenv("NINFER_KV_DEQ_TRACE") != nullptr) {
+        for (std::size_t index = 0; index < sources.size() && index < 2U; ++index) {
+            KVRetrieval::debug_scan_page_keys(sources[index].source.data(),
+                                              static_cast<std::uint32_t>(sources[index].absolute_token /
+                                                                         kPagedKVPageSize));
+        }
+    }
     for (std::size_t index = 0; index < sources.size(); ++index) {
         const DeviceKVPageHandle destination =
             text_kv_addresses->physical_page(sequence.kv->text, sink_pages + index);
