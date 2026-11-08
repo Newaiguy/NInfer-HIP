@@ -1604,6 +1604,12 @@ void ProgramImpl::ensure_kv_window(SequenceState& sequence, std::uint32_t absolu
         }
         text_kv_addresses->slide_prefix_pages(
             sequence.kv->text, drop_pages, device.stream, sink_pages);
+        // The speculative cache addresses the same tokens, so it has to slide with the main cache or
+        // its compact frontier goes backwards and commit_frontier rejects it.
+        if (sequence.kv->backend) {
+            backend_kv_addresses->slide_prefix_pages(
+                *sequence.kv->backend, drop_pages, device.stream, sink_pages);
+        }
         slid = true;
         if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
             std::fprintf(stderr, "[win] slide -> base=%u (abs_end=%u) frontier=%u\n",
@@ -1968,9 +1974,11 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
             backend_frontier = backend_tokens > g_ninfer_kv_window_base_tokens
                                    ? backend_tokens - g_ninfer_kv_window_base_tokens
                                    : 0U;
+            const std::uint32_t backend_page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
             const std::uint32_t backend_capacity =
-                backend_kv_addresses->entitlement(*sequence.kv->backend) *
-                static_cast<std::uint32_t>(kPagedKVPageSize);
+                std::min(backend_kv_addresses->entitlement(*sequence.kv->backend),
+                         backend_kv_addresses->mapped_pages(*sequence.kv->backend)) *
+                backend_page_size;
             if (backend_frontier > backend_capacity) { backend_frontier = backend_capacity; }
         }
     }
@@ -2011,7 +2019,12 @@ void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_t
     }
     text_kv_addresses->destructive_truncate(sequence.kv->text, main_trim);
     if (sequence.kv->backend) {
-        backend_kv_addresses->destructive_truncate(*sequence.kv->backend, backend_tokens);
+        // Same compact coordinates as the commit above: the speculative cache is window addressed.
+        const std::uint32_t backend_trim =
+            backend_tokens > g_ninfer_kv_window_base_tokens
+                ? backend_tokens - g_ninfer_kv_window_base_tokens
+                : 0U;
+        backend_kv_addresses->destructive_truncate(*sequence.kv->backend, backend_trim);
     }
 }
 
