@@ -1482,7 +1482,10 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     // Resident-window mode (Leg B): the Main KV address space holds only the newest pages, so the
     // execution path addresses it in COMPACT coordinates (absolute position minus the window base);
     // RoPE positions stay absolute. Sliding itself happens at chunk boundaries in ensure_kv_window().
-    std::uint32_t compact_tokens = main_tokens;
+    std::uint32_t compact_tokens  = main_tokens;
+    // The speculative (MTP) cache lives in the same windowed address space, so it is compacted the
+    // same way; leaving it absolute asked for one page per context token and blew the entitlement.
+    std::uint32_t compact_backend = backend_tokens;
     static const bool resident_windowed = [] {
         const char* env = std::getenv("NINFER_RESIDENT_TOKENS");
         return env != nullptr && env[0] != '\0';
@@ -1495,6 +1498,11 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
         // Absolute -> compact: the retained sink occupies the low slots, so the tail shift is the
         // window base minus the sink that is still mapped in front of it.
         const std::uint32_t shift = window_base == 0 ? 0U : window_base - sink_tokens;
+        compact_backend = backend_tokens > shift ? backend_tokens - shift : 0U;
+        const std::uint32_t backend_capacity =
+            backend_kv_addresses->entitlement(*sequence.kv->backend) *
+            static_cast<std::uint32_t>(kPagedKVPageSize);
+        if (compact_backend > backend_capacity) { compact_backend = backend_capacity; }
         g_ninfer_kv_window_base_tokens = shift;
         const std::uint32_t window_tokens  = resident_pages * kPagedKVPageSize;
         compact_tokens = main_tokens > shift ? main_tokens - shift : 0U;
@@ -1509,7 +1517,7 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
     }
     text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, compact_tokens, device.stream);
     if (backend_tokens != 0) {
-        backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend, backend_tokens,
+        backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend, compact_backend,
                                                       device.stream);
     }
 }
