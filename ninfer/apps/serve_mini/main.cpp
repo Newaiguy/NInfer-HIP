@@ -342,6 +342,7 @@ int main(int argc, char** argv) {
         const std::uint32_t max_tokens =
             body.contains("max_tokens") ? body.value("max_tokens", 0U) : body.value("max_completion_tokens", 0U);
         req_opts.execution.requested_output_tokens = max_tokens;
+    req_opts.execution.allow_prefix_reuse = false;
         if (body.contains("temperature") && !body.at("temperature").is_null()) {
             req_opts.execution.sampling.temperature = body.value("temperature", 0.0F);
         }

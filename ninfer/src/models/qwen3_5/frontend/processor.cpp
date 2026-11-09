@@ -719,7 +719,7 @@ void assign_positions(ProcessedInput& output,
         // cursor only seeds the temporal axis. Anchoring them on the cursor shifted every vision
         // token by the prefix length and left the tower able to see tone but not layout.
         const char* zero_env = std::getenv("NINFER_VISION_POS_ZERO");
-        const bool pos_zero  = zero_env != nullptr && zero_env[0] == '1';
+        const bool pos_zero  = zero_env == nullptr || zero_env[0] != '0';
         const std::int32_t hw_base = pos_zero ? 0 : current;
         std::size_t index = run.tokens.begin;
         for (int y = 0; y < gh; ++y) {

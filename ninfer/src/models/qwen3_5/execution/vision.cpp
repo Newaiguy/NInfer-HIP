@@ -321,6 +321,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto patches  = static_cast<std::int32_t>(patches64);
     const auto tokens   = static_cast<std::int32_t>(tokens64);
     cudaStream_t stream = ctx_.stream;
+    // The workspace is reused across requests, and the vision attention tiles read a padded tail
+    // past the real token count. Leftover bytes from a previous image would land in those lanes and
+    // poison the layer 0 softmax (observed as NaNs and drifting answers on the second request), so
+    // the encode starts from a zeroed arena every time.
+    (void)cudaMemsetAsync(backing.data, 0, layout.bytes, stream);
 
     const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
                              const LayoutRegion& region) {
