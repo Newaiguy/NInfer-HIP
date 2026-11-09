@@ -9,6 +9,8 @@ CASES = [
     ("_req_corner_tr.json", "top-right"),
     ("_req_bars.json", "red blue green"),
     ("_req_corner_bl.json", "bottom-left"),
+    ("_req_ud_top.json", "top"),
+    ("_req_ud_bot.json", "bottom"),
     ("_req_txt.json", "NINFER"),
 ]
 
