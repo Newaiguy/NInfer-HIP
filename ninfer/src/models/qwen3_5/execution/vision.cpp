@@ -337,6 +337,19 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                       static_cast<std::uint64_t>(patches64));
         copy_host(control.position_ids.data(), position_ids, stream);
         copy_host(item.patches.data(), patch_bf16, stream);
+        if (std::getenv("NINFER_VISION_NAN") != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            const std::size_t np = static_cast<std::size_t>(patch_bf16.ne[0]) * static_cast<std::size_t>(patch_bf16.ne[1]);
+            std::vector<std::uint16_t> hp(np);
+            (void)cudaMemcpy(hp.data(), patch_bf16.data, np * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+            std::size_t bad = 0;
+            for (std::size_t i = 0; i < np; ++i) {
+                std::uint32_t w = static_cast<std::uint32_t>(hp[i]) << 16; float f = 0.0F;
+                std::memcpy(&f, &w, sizeof(float));
+                if (!std::isfinite(f)) { ++bad; }
+            }
+            std::fprintf(stderr, "[vision-in] patch_nonfinite=%zu/%zu\n", bad, np); std::fflush(stderr);
+        }
         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
         ops::add_bias(parameters_.patch_embedding_bias, x, stream);
         // The artifact records the source table shape [rows,hidden], while Tensor's
@@ -344,6 +357,17 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         // row-major, so this is a zero-copy [hidden,rows] view, not a transpose.
         copy_host(control.position_table_indices.data(), pos_indices, stream);
         copy_host(control.position_table_weights.data(), pos_weights, stream);
+        if (std::getenv("NINFER_VISION_NAN") != nullptr) {
+            const auto& ix = control.position_table_indices;
+            const auto& wt = control.position_table_weights;
+            std::int32_t lo = ix.empty() ? 0 : ix.front();
+            std::int32_t hi = lo; double wsum = 0.0;
+            for (const std::int32_t v : ix) { lo = std::min(lo, v); hi = std::max(hi, v); }
+            for (const float v : wt) { wsum += static_cast<double>(v); }
+            std::fprintf(stderr, "[vision-pos] idx=%d..%d table=%d weights=%zu wsum=%.3f\n", lo, hi,
+                         static_cast<int>(config_.num_position_embeddings), wt.size(), wsum);
+            std::fflush(stderr);
+        }
         Tensor position_table = parameters_.position_embedding.reshape(
             {dimension(config_.hidden_size), dimension(config_.num_position_embeddings)});
         if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
