@@ -5,13 +5,7 @@ EXE = os.path.join(ROOT, "build", "infer_serve_nordc.exe")
 MODEL = "E:/ninfer-models/Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer"
 PORT = 8099
 CASES = [
-    ("_req_corner.json", "top-left"),
-    ("_req_corner_tr.json", "top-right"),
-    ("_req_bars.json", "red blue green"),
-    ("_req_corner_bl.json", "bottom-left"),
-    ("_req_ud_top.json", "top"),
-    ("_req_ud_bot.json", "bottom"),
-    ("_req_txt.json", "NINFER"),
+    ("_req_quad4.json", "quad4"),
 ]
 
 
