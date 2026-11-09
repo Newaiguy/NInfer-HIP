@@ -377,6 +377,21 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             std::fflush(stderr);
         }
     }
+    const auto check_nan = [&](const Tensor& value, std::size_t current_layer, const char* tag) {
+        if (std::getenv("NINFER_VISION_NAN") == nullptr) { return; }
+        (void)cudaStreamSynchronize(stream);
+        const std::size_t count = static_cast<std::size_t>(value.ne[0]) * static_cast<std::size_t>(value.ne[1]);
+        std::vector<std::uint16_t> host(count);
+        (void)cudaMemcpy(host.data(), value.data, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        std::size_t bad = 0; double total = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            std::uint32_t w = static_cast<std::uint32_t>(host[i]) << 16; float f = 0.0F;
+            std::memcpy(&f, &w, sizeof(float));
+            if (!std::isfinite(f)) { ++bad; } else { total += static_cast<double>(f); }
+        }
+        std::fprintf(stderr, "[vision-nan] layer=%zu %s nonfinite=%zu/%zu mean=%.4f\n", current_layer, tag, bad, count, bad == count ? 0.0 : total / static_cast<double>(count - bad));
+        std::fflush(stderr);
+    };
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));
@@ -449,6 +464,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             project(attended, block.output, projected, layout.projection_scratch);
             ops::add_bias(block.output_bias, projected, stream);
             ops::residual_add(projected, x, stream);
+            check_nan(x, layer, "attn");
         }
         {
             nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
@@ -537,6 +553,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 std::fprintf(stderr, "[vision-mlp] %zu up=%.3f/%.3f down=%.4f/%.4f\n", layer, mu, std::sqrt(qu / static_cast<double>(count_u) - mu * mu), md, std::sqrt(qd / static_cast<double>(count_d) - md * md)); std::fflush(stderr);
             }
             ops::residual_add(down, x, stream);
+            check_nan(x, layer, "mlp");
         }
         if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
             (void)cudaStreamSynchronize(stream);
