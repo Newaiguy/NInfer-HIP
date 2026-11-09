@@ -643,8 +643,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         ops::gelu(hidden, ops::GeluMode::Exact, stream);
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
-    if (const char* scale_env = std::getenv("NINFER_VISION_SCALE"); scale_env != nullptr) {
-        const float factor = std::strtof(scale_env, nullptr);
+    // The tower output is roughly two hundred times wider than a text embedding, so splicing it at
+    // full amplitude drowns the prompt and the model falls back to its text prior alone. 0.1 keeps
+    // the features readable while landing close enough to the embedding range to be attributed.
+    if (const char* scale_env = std::getenv("NINFER_VISION_SCALE"); true) {
+        const float factor     = scale_env != nullptr ? std::strtof(scale_env, nullptr) : 0.1F;
         if (factor > 0.0F && factor != 1.0F) { ops::scale_bf16(output, factor, stream); }
     }
     }

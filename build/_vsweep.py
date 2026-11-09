@@ -6,6 +6,11 @@ MODEL = "E:/ninfer-models/Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer"
 PORT = 8099
 CASES = [
     ("_req_quad4.json", "quad4"),
+    ("_req_corner.json", "TL"),
+    ("_req_corner_tr.json", "TR"),
+    ("_req_corner_bl.json", "BL"),
+    ("_req_bars.json", "bars"),
+    ("_req_txt.json", "txt"),
 ]
 
 
