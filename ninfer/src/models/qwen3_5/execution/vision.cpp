@@ -327,6 +327,22 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         WorkspaceArena scratch(region.bind(backing));
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
     };
+    const auto nan_scan = [&](const Tensor& value, const char* tag) {
+        if (std::getenv("NINFER_VISION_NAN") == nullptr) { return; }
+        (void)cudaStreamSynchronize(stream);
+        const std::size_t count = static_cast<std::size_t>(value.ne[0]) * static_cast<std::size_t>(value.ne[1]);
+        std::vector<std::uint16_t> host(count);
+        (void)cudaMemcpy(host.data(), value.data, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        std::size_t bad = 0; double total = 0.0;
+        for (std::size_t i = 0; i < count; ++i) {
+            std::uint32_t w = static_cast<std::uint32_t>(host[i]) << 16; float f = 0.0F;
+            std::memcpy(&f, &w, sizeof(float));
+            if (!std::isfinite(f)) { ++bad; } else { total += static_cast<double>(f); }
+        }
+        std::fprintf(stderr, "[vision-stage] %s nonfinite=%zu/%zu mean=%.4f\n", tag, bad, count,
+                     bad == count ? 0.0 : total / static_cast<double>(count - bad));
+        std::fflush(stderr);
+    };
     Tensor position_ids = layout.position_ids.bind(backing);
     Tensor x            = layout.x.bind(backing);
     Tensor patch_bf16   = layout.patch_bf16.bind(backing);
@@ -352,6 +368,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         }
         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
         ops::add_bias(parameters_.patch_embedding_bias, x, stream);
+        nan_scan(x, "embed");
         // The artifact records the source table shape [rows,hidden], while Tensor's
         // contiguous matrix convention is [inner,columns]. The payload is already
         // row-major, so this is a zero-copy [hidden,rows] view, not a transpose.
@@ -381,6 +398,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             std::fprintf(stderr, "[vision-patchonly] mean=%.4f std=%.4f\n", m0, std::sqrt(q0 / static_cast<double>(total0) - m0 * m0)); std::fflush(stderr);
         }
         ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
+        nan_scan(x, "pos");
         if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
             (void)cudaStreamSynchronize(stream);
             std::uint16_t probe[64] = {};
