@@ -333,13 +333,14 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         const std::size_t count = static_cast<std::size_t>(value.ne[0]) * static_cast<std::size_t>(value.ne[1]);
         std::vector<std::uint16_t> host(count);
         (void)cudaMemcpy(host.data(), value.data, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
-        std::size_t bad = 0; double total = 0.0;
+        std::size_t bad = 0; double total = 0.0; std::size_t first_bad = count;
         for (std::size_t i = 0; i < count; ++i) {
             std::uint32_t w = static_cast<std::uint32_t>(host[i]) << 16; float f = 0.0F;
             std::memcpy(&f, &w, sizeof(float));
-            if (!std::isfinite(f)) { ++bad; } else { total += static_cast<double>(f); }
+            if (!std::isfinite(f)) { if (bad == 0) { first_bad = i; } ++bad; } else { total += static_cast<double>(f); }
         }
-        std::fprintf(stderr, "[vision-stage] %s nonfinite=%zu/%zu mean=%.4f\n", tag, bad, count,
+        std::fprintf(stderr, "[vision-stage] %s nonfinite=%zu/%zu first_token=%zu mean=%.4f\n", tag, bad, count,
+                     first_bad / static_cast<std::size_t>(config_.hidden_size),
                      bad == count ? 0.0 : total / static_cast<double>(count - bad));
         std::fflush(stderr);
     };
@@ -425,13 +426,14 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         const std::size_t count = static_cast<std::size_t>(value.ne[0]) * static_cast<std::size_t>(value.ne[1]);
         std::vector<std::uint16_t> host(count);
         (void)cudaMemcpy(host.data(), value.data, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
-        std::size_t bad = 0; double total = 0.0;
+        std::size_t bad = 0; double total = 0.0; std::size_t first_bad = count;
         for (std::size_t i = 0; i < count; ++i) {
             std::uint32_t w = static_cast<std::uint32_t>(host[i]) << 16; float f = 0.0F;
             std::memcpy(&f, &w, sizeof(float));
-            if (!std::isfinite(f)) { ++bad; } else { total += static_cast<double>(f); }
+            if (!std::isfinite(f)) { if (bad == 0) { first_bad = i; } ++bad; } else { total += static_cast<double>(f); }
         }
-        std::fprintf(stderr, "[vision-nan] layer=%zu %s nonfinite=%zu/%zu mean=%.4f\n", current_layer, tag, bad, count, bad == count ? 0.0 : total / static_cast<double>(count - bad));
+        std::fprintf(stderr, "[vision-nan] layer=%zu %s nonfinite=%zu/%zu first_token=%zu mean=%.4f\n", current_layer, tag, bad, count,
+                 first_bad / static_cast<std::size_t>(config_.hidden_size), bad == count ? 0.0 : total / static_cast<double>(count - bad));
         std::fflush(stderr);
     };
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
