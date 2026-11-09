@@ -490,7 +490,8 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                      dimension(config_.num_heads), dimension(config_.num_heads)},
                     static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.hidden_size /
                                                                            config_.num_heads))),
-                    control.segment_length, attended_heads, stream);
+                    std::getenv("NINFER_VISION_SEG1") != nullptr ? 1 : control.segment_length,
+                    attended_heads, stream);
             }
             if (std::getenv("NINFER_VISION_TRACE") != nullptr && (layer >= 14)) {
                 (void)cudaStreamSynchronize(stream);
