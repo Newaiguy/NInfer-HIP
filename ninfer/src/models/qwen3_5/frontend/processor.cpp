@@ -735,8 +735,9 @@ void assign_positions(ProcessedInput& output,
         for (int y = 0; y < gh; ++y) {
             for (int x = 0; x < gw; ++x, ++index) {
                 set(0, index, current);
-                set(1, index, hw_base + y);
-                set(2, index, hw_base + x);
+                const bool swap_hw = std::getenv("NINFER_VISION_HW_SWAP") != nullptr;
+                set(1, index, hw_base + (swap_hw ? x : y));
+                set(2, index, hw_base + (swap_hw ? y : x));
                 maximum = std::max({maximum, current, hw_base + y, hw_base + x});
             }
         }
