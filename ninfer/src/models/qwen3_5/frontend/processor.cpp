@@ -312,6 +312,23 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
     resize_bicubic(image, size, control);
     std::size_t cursor = 0;
     const std::vector<const media::decode::Image*> frames{&image, &image};
+    if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+        // Colours have to survive decode + resize + patchify; a grey payload here means the loss is
+        // before the vision tower, not inside it.
+        double sums[3] = {0.0, 0.0, 0.0};
+        const std::size_t samples = image.rgb.size() / 3U;
+        for (std::size_t index = 0; index < samples; ++index) {
+            for (int channel = 0; channel < 3; ++channel) {
+                sums[channel] += image.rgb[index * 3U + static_cast<std::size_t>(channel)];
+            }
+        }
+        const std::size_t divisor = samples == 0 ? 1 : samples;
+        std::fprintf(stderr, "[vision] grid=%dx%d resized=%dx%d rgb_mean=%.1f/%.1f/%.1f\n", gh, gw,
+                     size.h, size.w, sums[0] / static_cast<double>(divisor),
+                     sums[1] / static_cast<double>(divisor),
+                     sums[2] / static_cast<double>(divisor));
+        std::fflush(stderr);
+    }
     for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
         check_preparation_control(control);
         for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
@@ -324,6 +341,21 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
         }
     }
     if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
+    if (std::getenv("NINFER_VISION_TRACE") != nullptr && !out.payload->mutable_span().empty()) {
+        // Channel-major patch payload: sample pixel 0 of each channel to prove the colours survived
+        // the normalisation LUT rather than collapsing to grey.
+        const std::uint16_t* payload = out.payload->mutable_span().data();
+        float sample[3]              = {0.0F, 0.0F, 0.0F};
+        for (int channel = 0; channel < 3; ++channel) {
+            const std::uint16_t bits =
+                payload[static_cast<std::size_t>(channel) * kPatch * kPatch * kTemporal];
+            std::uint32_t wide = static_cast<std::uint32_t>(bits) << 16;
+            std::memcpy(&sample[channel], &wide, sizeof(float));
+        }
+        std::fprintf(stderr, "[vision-patch] c0=%.4f c1=%.4f c2=%.4f\n", sample[0], sample[1],
+                     sample[2]);
+        std::fflush(stderr);
+    }
     return out;
 }
 

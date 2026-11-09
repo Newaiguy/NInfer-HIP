@@ -18,6 +18,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -335,7 +338,36 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         copy_host(control.position_table_weights.data(), pos_weights, stream);
         Tensor position_table = parameters_.position_embedding.reshape(
             {dimension(config_.hidden_size), dimension(config_.num_position_embeddings)});
+        if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            const std::size_t total0 = static_cast<std::size_t>(x.ne[0]) * static_cast<std::size_t>(x.ne[1]);
+            std::vector<std::uint16_t> all0(total0);
+            (void)cudaMemcpy(all0.data(), x.data, total0 * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+            double s0 = 0.0, q0 = 0.0;
+            for (std::size_t i = 0; i < total0; ++i) { std::uint32_t w = static_cast<std::uint32_t>(all0[i]) << 16; float v = 0.0F; std::memcpy(&v, &w, sizeof(float)); s0 += v; q0 += static_cast<double>(v) * static_cast<double>(v); }
+            const double m0 = s0 / static_cast<double>(total0);
+            std::fprintf(stderr, "[vision-patchonly] mean=%.4f std=%.4f\n", m0, std::sqrt(q0 / static_cast<double>(total0) - m0 * m0)); std::fflush(stderr);
+        }
         ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
+        if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            std::uint16_t probe[64] = {};
+            (void)cudaMemcpy(probe, x.data, sizeof(probe), cudaMemcpyDeviceToHost);
+            double sum     = 0.0;
+            double squares = 0.0;
+            for (std::size_t index = 0; index < 64; ++index) {
+                std::uint32_t wide = static_cast<std::uint32_t>(probe[index]) << 16;
+                float value        = 0.0F;
+                std::memcpy(&value, &wide, sizeof(float));
+                sum += static_cast<double>(value);
+                squares += static_cast<double>(value) * static_cast<double>(value);
+            }
+            const double mean      = sum / 64.0;
+            const double deviation = std::sqrt(std::max(0.0, squares / 64.0 - mean * mean));
+            std::fprintf(stderr, "[vision-embed] patches=%d hidden=%d std=%.5f mean=%.5f layers=%zu\n",
+                         x.ne[1], x.ne[0], deviation, mean, parameters_.layers.size());
+            std::fflush(stderr);
+        }
     }
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
@@ -381,6 +413,16 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                                                            config_.num_heads))),
                     control.segment_length, attended_heads, stream);
             }
+            if (std::getenv("NINFER_VISION_TRACE") != nullptr && (layer >= 14)) {
+                (void)cudaStreamSynchronize(stream);
+                const std::size_t count_a = static_cast<std::size_t>(attended.ne[0]) * static_cast<std::size_t>(attended.ne[1]);
+                std::vector<std::uint16_t> host_a(count_a);
+                (void)cudaMemcpy(host_a.data(), attended.data, count_a * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double sa = 0.0, qa = 0.0;
+                for (std::size_t i = 0; i < count_a; ++i) { std::uint32_t w = static_cast<std::uint32_t>(host_a[i]) << 16; float f = 0.0F; std::memcpy(&f, &w, sizeof(float)); sa += f; qa += static_cast<double>(f) * static_cast<double>(f); }
+                const double ma = sa / static_cast<double>(count_a);
+                std::fprintf(stderr, "[vision-attn] %zu attn=%.4f/%.4f\n", layer, ma, std::sqrt(qa / static_cast<double>(count_a) - ma * ma)); std::fflush(stderr);
+            }
             Tensor projected = layout.projected.bind(backing);
             project(attended, block.output, projected, layout.projection_scratch);
             ops::add_bias(block.output_bias, projected, stream);
@@ -394,13 +436,87 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             {
                 Tensor h = layout.mlp_norm.bind(backing);
                 ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
+            if (std::getenv("NINFER_VISION_TRACE") != nullptr && true && true) {
+                (void)cudaStreamSynchronize(stream);
+                const int wn = static_cast<int>(block.norm2.weight.ne[0]);
+                std::vector<std::uint16_t> wh(static_cast<std::size_t>(wn));
+                (void)cudaMemcpy(wh.data(), block.norm2.weight.data, static_cast<std::size_t>(wn) * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                const int w1n = static_cast<int>(block.norm1.weight.ne[0]);
+                std::vector<std::uint16_t> w1h(static_cast<std::size_t>(w1n));
+                (void)cudaMemcpy(w1h.data(), block.norm1.weight.data, static_cast<std::size_t>(w1n) * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double w1s = 0.0, w1q = 0.0;
+                for (int i = 0; i < w1n; ++i) { std::uint32_t u1 = static_cast<std::uint32_t>(w1h[i]) << 16; float f1 = 0.0F; std::memcpy(&f1, &u1, sizeof(float)); w1s += f1; w1q += static_cast<double>(f1) * static_cast<double>(f1); }
+                std::fprintf(stderr, "[vision-w1] layer=%zu std=%.4f mean0=%.4f\n", layer, std::sqrt(w1q / static_cast<double>(w1n) - (w1s / static_cast<double>(w1n)) * (w1s / static_cast<double>(w1n))), w1s / static_cast<double>(w1n));
+                std::fflush(stderr);
+                std::fflush(stderr);
+                double ws = 0.0, wq = 0.0;
+                for (int i = 0; i < wn; ++i) { std::uint32_t wu = static_cast<std::uint32_t>(wh[i]) << 16; float f = 0.0F; std::memcpy(&f, &wu, sizeof(float)); ws += f; wq += static_cast<double>(f) * static_cast<double>(f); }
+                const double wm = ws / static_cast<double>(wn);
+                std::fprintf(stderr, "[vision-w] layer=%zu n=%d mean=%.4f std=%.4f x0=%.4f x1=%.4f x2=%.4f\n", layer, wn, wm, std::sqrt(wq / static_cast<double>(wn) - wm * wm), ([](std::uint16_t v){ std::uint32_t u = static_cast<std::uint32_t>(v) << 16; float f = 0.0F; std::memcpy(&f, &u, sizeof(float)); return f; })(wh[0]), ([](std::uint16_t v){ std::uint32_t u = static_cast<std::uint32_t>(v) << 16; float f = 0.0F; std::memcpy(&f, &u, sizeof(float)); return f; })(wh[1]), ([](std::uint16_t v){ std::uint32_t u = static_cast<std::uint32_t>(v) << 16; float f = 0.0F; std::memcpy(&f, &u, sizeof(float)); return f; })(wh[2]));
+                std::vector<std::uint16_t> bh(static_cast<std::size_t>(wn));
+                (void)cudaMemcpy(bh.data(), block.norm2.bias.data, static_cast<std::size_t>(wn) * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double bs = 0.0, bq = 0.0;
+                for (int i = 0; i < wn; ++i) { std::uint32_t ub = static_cast<std::uint32_t>(bh[i]) << 16; float fb = 0.0F; std::memcpy(&fb, &ub, sizeof(float)); bs += fb; bq += static_cast<double>(fb) * static_cast<double>(fb); }
+                std::fprintf(stderr, "[vision-b] layer=%zu std=%.4f mean=%.4f\n", layer, std::sqrt(bq / wn - (bs / wn) * (bs / wn)), bs / wn);
+                std::fflush(stderr);
+                std::fflush(stderr);
+            }
+            if (std::getenv("NINFER_VISION_TRACE") != nullptr && (layer >= 14)) {
+                (void)cudaStreamSynchronize(stream);
+                const std::size_t count_h = static_cast<std::size_t>(h.ne[0]) * static_cast<std::size_t>(h.ne[1]);
+                std::vector<std::uint16_t> host_h(count_h);
+                (void)cudaMemcpy(host_h.data(), h.data, count_h * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double sh = 0.0, qh = 0.0;
+                for (std::size_t i = 0; i < count_h; ++i) { std::uint32_t w = static_cast<std::uint32_t>(host_h[i]) << 16; float f = 0.0F; std::memcpy(&f, &w, sizeof(float)); sh += f; qh += static_cast<double>(f) * static_cast<double>(f); }
+                const double mh = sh / static_cast<double>(count_h);
+                std::fprintf(stderr, "[vision-norm] %zu h=%.4f/%.4f\n", layer, mh, std::sqrt(qh / static_cast<double>(count_h) - mh * mh)); std::fflush(stderr);
+            }
                 project(h, block.fc1, up, layout.up_scratch);
             }
             ops::add_bias(block.fc1_bias, up, stream);
             ops::gelu(up, ops::GeluMode::Tanh, stream);
             project(up, block.fc2, down, layout.down_scratch);
             ops::add_bias(block.fc2_bias, down, stream);
+            if (std::getenv("NINFER_VISION_TRACE") != nullptr && (layer >= 14)) {
+                (void)cudaStreamSynchronize(stream);
+                const std::size_t count_d = static_cast<std::size_t>(down.ne[0]) * static_cast<std::size_t>(down.ne[1]);
+                std::vector<std::uint16_t> host_d(count_d);
+                (void)cudaStreamSynchronize(stream);
+                const std::size_t count_u = static_cast<std::size_t>(up.ne[0]) * static_cast<std::size_t>(up.ne[1]);
+                std::vector<std::uint16_t> host_u(count_u);
+                (void)cudaMemcpy(host_u.data(), up.data, count_u * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double su = 0.0, qu = 0.0;
+                for (std::size_t i = 0; i < count_u; ++i) { std::uint32_t wu = static_cast<std::uint32_t>(host_u[i]) << 16; float fu = 0.0F; std::memcpy(&fu, &wu, sizeof(float)); su += fu; qu += static_cast<double>(fu) * static_cast<double>(fu); }
+                const double mu = su / static_cast<double>(count_u);
+                (void)cudaMemcpy(host_d.data(), down.data, count_d * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                double sd = 0.0, qd = 0.0;
+                for (std::size_t i = 0; i < count_d; ++i) { std::uint32_t w = static_cast<std::uint32_t>(host_d[i]) << 16; float f = 0.0F; std::memcpy(&f, &w, sizeof(float)); sd += f; qd += static_cast<double>(f) * static_cast<double>(f); }
+                const double md = sd / static_cast<double>(count_d);
+                std::fprintf(stderr, "[vision-mlp] %zu up=%.3f/%.3f down=%.4f/%.4f\n", layer, mu, std::sqrt(qu / static_cast<double>(count_u) - mu * mu), md, std::sqrt(qd / static_cast<double>(count_d) - md * md)); std::fflush(stderr);
+            }
             ops::residual_add(down, x, stream);
+        }
+        if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            std::uint16_t probe[4] = {};
+            const std::size_t step = static_cast<std::size_t>(x.ne[0]);
+            for (std::size_t t = 0; t < 4; ++t) { (void)cudaMemcpy(probe + t, static_cast<const std::uint8_t*>(x.data) + t * step * 2U, sizeof(std::uint16_t), cudaMemcpyDeviceToHost); }
+            std::fprintf(stderr, "[vision-layer] %zu:", layer);
+            for (std::size_t t = 0; t < 4; ++t) { std::uint32_t w = static_cast<std::uint32_t>(probe[t]) << 16; float v = 0.0F; std::memcpy(&v, &w, sizeof(float)); std::fprintf(stderr, " %.4f", v); }
+            std::fprintf(stderr, "\n"); std::fflush(stderr);
+            const std::size_t total = static_cast<std::size_t>(x.ne[0]) * static_cast<std::size_t>(x.ne[1]);
+            std::vector<std::uint16_t> all(total);
+            (void)cudaMemcpy(all.data(), x.data, total * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+            double s = 0.0, q = 0.0;
+            for (std::size_t i = 0; i < total; ++i) { std::uint32_t w = static_cast<std::uint32_t>(all[i]) << 16; float v = 0.0F; std::memcpy(&v, &w, sizeof(float)); s += v; q += static_cast<double>(v) * static_cast<double>(v); }
+            const double m = s / static_cast<double>(total);
+            std::fprintf(stderr, "[vision-stat] %zu mean=%.4f std=%.4f\n", layer, m, std::sqrt(q / static_cast<double>(total) - m * m)); std::fflush(stderr);
+            std::uint16_t weights[2] = {};
+            (void)cudaMemcpy(weights, block.norm1.weight.data, sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+            (void)cudaMemcpy(weights + 1, block.qkv_bias.data, sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+            std::uint32_t a = static_cast<std::uint32_t>(weights[0]) << 16, b = static_cast<std::uint32_t>(weights[1]) << 16;
+            float w0 = 0.0F, b0 = 0.0F; std::memcpy(&w0, &a, sizeof(float)); std::memcpy(&b0, &b, sizeof(float));
+            std::fprintf(stderr, "[vision-weight] %zu norm1=%.4f qkvbias=%.6f\n", layer, w0, b0); std::fflush(stderr);
         }
     }
 
@@ -417,6 +533,65 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         ops::gelu(hidden, ops::GeluMode::Exact, stream);
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
+    }
+    if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+        // A constant embedding here means the vision tower never sees the patch colours; a varying
+        // one means the fault is downstream in how the tokens reach the text model.
+        (void)cudaStreamSynchronize(stream);
+        std::uint16_t host[8] = {};
+        double sum            = 0.0;
+        double squares        = 0.0;
+        const std::size_t samples = static_cast<std::size_t>(std::min(output.ne[0] * output.ne[1], 8));
+        (void)cudaStreamSynchronize(stream);
+        (void)cudaMemcpy(host, output.data, samples * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "[vision-out] hidden=%d tokens=%d first=", output.ne[0], output.ne[1]);        for (std::size_t index = 0; index < samples; ++index) {
+            std::uint32_t wide = static_cast<std::uint32_t>(host[index]) << 16;
+            float value        = 0.0F;
+            std::memcpy(&value, &wide, sizeof(float));
+            sum += static_cast<double>(value);
+            squares += static_cast<double>(value) * static_cast<double>(value);
+            std::fprintf(stderr, "%.4f ", value);
+        }
+        if (samples != 0) {
+            const double mean      = sum / static_cast<double>(samples);
+            const double deviation = std::sqrt(std::max(0.0, squares / static_cast<double>(samples) -
+                                                                 mean * mean));
+            std::fprintf(stderr, "mean=%.4f std=%.4f", mean, deviation);
+        }
+        std::fprintf(stderr, "\n");
+        // Same feature dimension sampled across tokens: if these collapse, the tower is emitting one
+        // vector for every position and the image cannot be described.
+        const std::size_t stride = static_cast<std::size_t>(output.ne[0]);
+        {
+            const std::size_t tsel[2] = {0U, 90U}, dsel[5] = {0U, 100U, 1000U, 3000U, 5000U};
+            for (std::size_t ti = 0; ti < 2; ++ti) {
+                std::fprintf(stderr, "[vision-dim] token=%zu:", tsel[ti]);
+                for (std::size_t di = 0; di < 5; ++di) {
+                    std::uint16_t raw = 0;
+                    (void)cudaMemcpy(&raw, static_cast<const std::uint8_t*>(output.data) + (tsel[ti] * stride + dsel[di]) * 2U, sizeof(raw), cudaMemcpyDeviceToHost);
+                    std::uint32_t wide = static_cast<std::uint32_t>(raw) << 16; float value = 0.0F; std::memcpy(&value, &wide, sizeof(float));
+                    std::fprintf(stderr, " d%zu=%.4f", dsel[di], value);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::fflush(stderr);
+        }
+        std::uint16_t across[6]  = {};
+        for (std::size_t token = 0; token < 6 && token * stride < static_cast<std::size_t>(
+                                                                     output.ne[0] * output.ne[1]);
+             ++token) {
+            (void)cudaMemcpy(across + token, static_cast<const std::uint8_t*>(output.data) + token * stride * 2U,
+                             sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        }
+        std::fprintf(stderr, "[vision-across] ");
+        for (std::size_t token = 0; token < 6; ++token) {
+            std::uint32_t wide = static_cast<std::uint32_t>(across[token]) << 16;
+            float value        = 0.0F;
+            std::memcpy(&value, &wide, sizeof(float));
+            std::fprintf(stderr, "%.4f ", value);
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
     }
 }
 

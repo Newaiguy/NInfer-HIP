@@ -162,3 +162,31 @@ are available for runtime capacity; the largest capacity this device can hold is
 - **发布**：pre-r9 已推送 GitHub（`5265699`），Release `v0.1.0-pre-r9` 附
   `ninfer_mini_nordc.exe`（191,730,688 B，
   sha256 `5ae3816e517284efa007d0a46bac08e5986c614f889613739cc050e2c4cdf7ed`）。
+
+## 14. 多模态：视觉塔参数异常（2026-11-09）
+
+现象：文本/流式/接口全正常；图像可解码入 prompt（448x448 -> 196 视觉 token + 25 文本 = 221），但模型对纯红图与纯蓝图都回答 "Black"，三色条答 "black, white, gray"。
+
+已排除（逐项实测）：
+- 解码/缩放/颜色：`[vision] grid=28x28 rgb_mean=230/20/20`（红）与 `20/20/230`（蓝），patchify 后 `c0/c1/c2` 完全镜像，正确。
+- patch embedding、pos-embed、merger、多模态 token 拼接（`[vision-splice]` 196 列 = 14x14，`<|vision_start|>/<|image_pad|>/<|vision_end|>` 齐备）、`ops::scatter` 语义。
+- LayerNorm 数学与内核：`NINFER_LN_GENERIC=1` 走通用内核结果逐位一致；Welford 顺序正确。
+- 加载路径：`b.direct(...)` 只是 `parameter(..., QType::BF16)` 的薄封装，`binder.values()` 会做 dtype 转换，不是 FP32/BF16 错位。
+- 转换器 `shensanshu\ambolio-base\tools\convert\qwen3_6_27b\convert.py` 只处理 config，不搬运张量；仓库内没有写 `norm2_weight` 的打包器。
+
+根因（数据指向）：`vision/layers/14..26/norm2_{weight,bias}` 被同倍率放大。
+```
+layer=0   weight 1.917  bias std 0.2444 mean  0.0062
+layer=13  weight 1.204  bias std 0.3014 mean -0.0035
+layer=23  weight 11.498 bias std 3.1428 mean -0.1836
+layer=26  weight 6.296  bias std 1.9829 mean -0.1856
+```
+同层 `norm1` 是正常的 LN 增益（0.47 -> 1.35）。LN bias 训练后稳定在 ±0.2，不会与 weight 同步涨 13 倍；`bias_std/weight_mean ≈ 0.27` 在 27 层几乎恒定 ⇒ 有 per-layer 系数 k 被折进 pre-norm 参数，而下游 `fc1` 没有 1/k 补偿。
+
+后果（机制已量化）：残差方差层 0-17 从 0.19 平稳涨到 1.68，**层 18 起每层 x3~4**，末层方差 2442（std≈49）。bf16 在量级 49 上 ULP≈0.25，而红蓝图的内容差仅约 0.1 ⇒ 被舍入抹掉，两图同答 "Black"。MLP 两级放大实测：`up`（gelu(fc1(h))）0.43→3.0，`fc2` 再放大 3~6 倍，`down/x ≈ 0.29`。
+
+下一步（两条，判据明确）：
+1. 打印 `layer.fc1`（量化权重，`{intermediate, h}`，输入 `mlp_input`）在层 0/16/24 的实际幅度；若三层同量级 ⇒ 无补偿，根因在 artifact 生成端（需找回生成该 `.ninfer` 的打包器）。
+2. 在 `vision.cpp:438` 的 `ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1e-6F, h, stream);` 之后加 `NINFER_VISION_NONORM2`，用归一化增益重跑红/蓝图；若答 Red/Blue 即确认 k 是病因。
+
+服务端（`ninfer/apps/serve_mini/main.cpp`）与文本链路不受影响；所有探针在 `NINFER_VISION_TRACE` / `NINFER_LN_TRACE` 门控下，默认静默。
