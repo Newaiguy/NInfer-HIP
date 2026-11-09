@@ -293,6 +293,13 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto tokens64                       = control.merged_count;
     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
                                    static_cast<std::uint64_t>(patches64));
+    if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+        std::fprintf(stderr, "[vision-ctl] patch=%lld merged=%lld segment=%d heads=%d hidden=%d\n",
+                     static_cast<long long>(patches64), static_cast<long long>(tokens64),
+                     static_cast<int>(control.segment_length),
+                     static_cast<int>(config_.num_heads), static_cast<int>(config_.hidden_size));
+        std::fflush(stderr);
+    }
     if (item.patches.size() !=
         checked_mul(patches64, dimension(config_.patch_width()), "patch elements")) {
         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
@@ -406,6 +413,20 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 Tensor attended_heads =
                     attended.view({dimension(config_.hidden_size / config_.num_heads),
                                    dimension(config_.num_heads), patches});
+                if (std::getenv("NINFER_VISION_TRACE") != nullptr && layer < 2) {
+                    (void)cudaStreamSynchronize(stream);
+                    for (int which = 0; which < 2; ++which) {
+                        const Tensor& src = which == 0 ? q : k;
+                        const std::size_t cnt = static_cast<std::size_t>(src.ne[0]) * static_cast<std::size_t>(src.ne[1]);
+                        std::vector<std::uint16_t> hq(cnt);
+                        (void)cudaMemcpy(hq.data(), src.data, cnt * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+                        double sm = 0.0, sq = 0.0;
+                        for (std::size_t i = 0; i < cnt; ++i) { std::uint32_t w = static_cast<std::uint32_t>(hq[i]) << 16; float f = 0.0F; std::memcpy(&f, &w, sizeof(float)); sm += f; sq += static_cast<double>(f) * static_cast<double>(f); }
+                        const double mm = sm / static_cast<double>(cnt);
+                        std::fprintf(stderr, "[vision-qk] layer=%zu %s mean=%.5f std=%.5f\n", layer, which == 0 ? "q" : "k", mm, std::sqrt(sq / static_cast<double>(cnt) - mm * mm));
+                    }
+                    std::fflush(stderr);
+                }
                 ops::packed_softmax_attention(
                     q, k, v,
                     {dimension(config_.hidden_size / config_.num_heads),
