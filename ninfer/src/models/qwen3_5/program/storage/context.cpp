@@ -231,6 +231,11 @@ void ProgramImpl::release_continuation_slot_best_effort(std::uint32_t index) noe
         return;
     }
     SequenceState& sequence = continuation_states[index];
+    if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-slot] retire index=%u seq=%p\n", index,
+                     static_cast<const void*>(&sequence));
+        std::fflush(stderr);
+    }
     release_active_shared_references(sequence);
     release_sequence_kv(sequence);
     release_sequence_state(sequence);
@@ -1373,6 +1378,10 @@ std::uint32_t ProgramImpl::backend_kv_valid(const SequenceState& sequence) const
 
 void ProgramImpl::resize_sequence_kv_entitlement(SequenceState& sequence, std::uint32_t text_pages,
                                                  std::uint32_t backend_pages) {
+    if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-op] resize text=%u backend=%u\n", text_pages, backend_pages);
+        std::fflush(stderr);
+    }
     if (!sequence.kv || text_pages == 0 ||
         (sequence.kv->backend.has_value() != (backend_pages != 0))) {
         throw std::invalid_argument("KV resize entitlement does not match the sequence bundle");
@@ -1384,6 +1393,11 @@ void ProgramImpl::resize_sequence_kv_entitlement(SequenceState& sequence, std::u
 }
 
 void ProgramImpl::bind_sequence_kv(SequenceState& sequence) {
+    if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-op] bind active=%d\n",
+                     text_kv_addresses->active(sequence.kv->text) ? 1 : 0);
+        std::fflush(stderr);
+    }
     if (!sequence.kv) { throw std::logic_error("KV allocation bundle is unavailable"); }
     const std::int32_t row = static_cast<std::int32_t>(sequence.lane);
     const bool text_active = text_kv_addresses->active(sequence.kv->text);
@@ -1473,6 +1487,10 @@ std::uint32_t g_kv_archive_watermark = 0;
 
 void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32_t main_tokens,
                                             std::uint32_t backend_tokens) {
+    if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-op] map main=%u backend=%u\n", main_tokens, backend_tokens);
+        std::fflush(stderr);
+    }
     if (!sequence.kv || main_tokens > capacity || backend_tokens > capacity) {
         throw std::logic_error("KV materialization request is outside the sequence bundle");
     }
@@ -1491,6 +1509,12 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
         return env != nullptr && env[0] != '\0';
     }();
     if (resident_windowed) {
+        if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+            std::fprintf(stderr, "[kv-op] map-resident lane=%u active=%d\n",
+                         static_cast<unsigned>(sequence.lane),
+                         text_kv_addresses->active(sequence.kv->text) ? 1 : 0);
+            std::fflush(stderr);
+        }
         const std::uint32_t window_base = text_kv_addresses->window_base_tokens(sequence.kv->text);
         const std::uint32_t resident_pages = text_kv_addresses->entitlement(sequence.kv->text);
         const std::uint32_t sink_tokens =
@@ -1499,10 +1523,17 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
         // window base minus the sink that is still mapped in front of it.
         const std::uint32_t shift = window_base == 0 ? 0U : window_base - sink_tokens;
         compact_backend = backend_tokens > shift ? backend_tokens - shift : 0U;
-        const std::uint32_t backend_capacity =
-            backend_kv_addresses->entitlement(*sequence.kv->backend) *
-            static_cast<std::uint32_t>(kPagedKVPageSize);
-        if (compact_backend > backend_capacity) { compact_backend = backend_capacity; }
+        // Only clamp against the speculative cache when this sequence actually owns one: dereferencing
+        // the empty optional handed a garbage handle to entitlement() and every windowed run died with
+        // "KV address-space handle is stale" before the first chunk.
+        if (sequence.kv->backend) {
+            const std::uint32_t backend_capacity =
+                backend_kv_addresses->entitlement(*sequence.kv->backend) *
+                static_cast<std::uint32_t>(kPagedKVPageSize);
+            if (compact_backend > backend_capacity) { compact_backend = backend_capacity; }
+        } else {
+            compact_backend = 0;
+        }
         g_ninfer_kv_window_base_tokens = shift;
         const std::uint32_t window_tokens  = resident_pages * kPagedKVPageSize;
         compact_tokens = main_tokens > shift ? main_tokens - shift : 0U;
@@ -1514,6 +1545,12 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
                          text_kv_addresses->committed_frontier(sequence.kv->text));
             std::fflush(stderr);
         }
+    }
+    if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-op] map main=%u backend=%u compact=%u active=%d\n", main_tokens,
+                     backend_tokens, compact_tokens,
+                     text_kv_addresses->active(sequence.kv->text) ? 1 : 0);
+        std::fflush(stderr);
     }
     text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, compact_tokens, device.stream);
     if (backend_tokens != 0) {
@@ -1973,6 +2010,10 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
 
 void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                                      std::uint32_t backend_tokens) {
+    if (std::getenv("NINFER_KV_OP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-op] commit main=%u backend=%u\n", main_tokens, backend_tokens);
+        std::fflush(stderr);
+    }
     if (!sequence.kv || main_tokens > capacity || backend_tokens > capacity ||
         (backend_tokens != 0 && !sequence.kv->backend)) {
         throw std::logic_error("KV commit request is outside the sequence bundle");
@@ -2071,6 +2112,13 @@ void ProgramImpl::release_active_sequence_kv_strict(SequenceState& sequence) noe
           !backend_kv_addresses->can_release_after_deactivate(*sequence.kv->backend)))) {
         std::terminate();
     }
+    if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-release] active seq=%p pages=%u frontier=%u\n",
+                     static_cast<const void*>(&sequence),
+                     text_kv_addresses->entitlement(sequence.kv->text),
+                     text_kv_addresses->committed_frontier(sequence.kv->text));
+        std::fflush(stderr);
+    }
     if (sequence.kv->backend &&
         !backend_kv_addresses->release_after_deactivate(*sequence.kv->backend)) {
         std::terminate();
@@ -2088,6 +2136,13 @@ void ProgramImpl::release_sequence_kv_strict(SequenceState& sequence) noexcept {
         (!backend_kv_addresses || !backend_kv_addresses->can_release(*sequence.kv->backend))) {
         std::terminate();
     }
+    if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-release] strict seq=%p pages=%u frontier=%u\n",
+                     static_cast<const void*>(&sequence),
+                     text_kv_addresses->entitlement(sequence.kv->text),
+                     text_kv_addresses->committed_frontier(sequence.kv->text));
+        std::fflush(stderr);
+    }
     if (sequence.kv->backend && !backend_kv_addresses->release(*sequence.kv->backend)) {
         std::terminate();
     }
@@ -2098,6 +2153,13 @@ void ProgramImpl::release_sequence_kv_strict(SequenceState& sequence) noexcept {
 
 void ProgramImpl::release_sequence_kv(SequenceState& sequence) noexcept {
     if (!sequence.kv) { return; }
+    if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+        std::fprintf(stderr, "[kv-release] plain seq=%p pages=%u frontier=%u\n",
+                     static_cast<const void*>(&sequence),
+                     text_kv_addresses->entitlement(sequence.kv->text),
+                     text_kv_addresses->committed_frontier(sequence.kv->text));
+        std::fflush(stderr);
+    }
     unbind_sequence_kv(sequence);
     if (sequence.kv->backend && backend_kv_addresses) {
         (void)backend_kv_addresses->release(*sequence.kv->backend);

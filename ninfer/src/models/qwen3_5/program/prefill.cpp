@@ -232,6 +232,14 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         const bool text_prefix_fork    = request_plan.text_prefix_fork_required;
         const bool backend_prefix_fork = request_plan.backend_prefix_fork_required;
         if (request_plan.reuse == ReusePath::Root) {
+            const bool same_as_root =
+                transaction.root_text_address.has_value() &&
+                sequence.kv.has_value() && sequence.kv->text == *transaction.root_text_address;
+            if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-root] same_as_root=%d before_release\n",
+                             static_cast<int>(same_as_root));
+                std::fflush(stderr);
+            }
             if (transaction.reserved_state_count != state_slots || state_slots == 0 ||
                 !transaction.root_text_address || !transaction.text_activation ||
                 transaction.root_backend_address.has_value() !=
@@ -258,6 +266,11 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 transaction.root_backend_address.reset();
             }
             sequence.kv.emplace(bundle);
+            if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-root] root_valid=%d\n",
+                             static_cast<int>(text_kv_addresses->valid(sequence.kv->text)));
+                std::fflush(stderr);
+            }
         } else if (preserving_source) {
             const bool private_source_ready = transaction.has_source &&
                                               transaction.source_index < continuation_capacity &&
@@ -324,6 +337,11 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 transaction.root_backend_address.reset();
             }
             sequence.kv.emplace(bundle);
+            if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-root] root_valid=%d\n",
+                             static_cast<int>(text_kv_addresses->valid(sequence.kv->text)));
+                std::fflush(stderr);
+            }
         } else {
             if (request_plan.state_fork_required !=
                 transaction.state_fork_destination.has_value()) {
@@ -505,6 +523,14 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
             transaction.state_fork_destination.reset();
         };
         if (request_plan.reuse == ReusePath::Root) {
+            const bool same_as_root =
+                transaction.root_text_address.has_value() &&
+                sequence.kv.has_value() && sequence.kv->text == *transaction.root_text_address;
+            if (std::getenv("NINFER_KV_RELEASE_TRACE") != nullptr) {
+                std::fprintf(stderr, "[kv-root] same_as_root=%d before_release\n",
+                             static_cast<int>(same_as_root));
+                std::fflush(stderr);
+            }
             sequence.rewrite_checkpoint = {};
             ordered_reset(sequence);
             sequence.ledger.clear();
