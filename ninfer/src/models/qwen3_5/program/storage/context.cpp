@@ -1453,6 +1453,8 @@ namespace {
 std::uint32_t kv_window_sink_tokens() {
     static const std::uint32_t value = [] {
         const char* env          = std::getenv("NINFER_SINK_TOKENS");
+        // A pinned sink compresses the tail and the recall region has to be carved out of it, so the
+        // default stays at zero; --sink-tokens opts into keeping the prefix.
         const unsigned long raw  = env != nullptr ? std::strtoul(env, nullptr, 10) : 0UL;
         return static_cast<std::uint32_t>(raw / kPagedKVPageSize * kPagedKVPageSize);
     }();
