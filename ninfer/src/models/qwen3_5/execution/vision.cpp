@@ -10,6 +10,7 @@
 #include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/scale.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/vision_pos_embed.h"
@@ -642,6 +643,10 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         ops::gelu(hidden, ops::GeluMode::Exact, stream);
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
+    if (const char* scale_env = std::getenv("NINFER_VISION_SCALE"); scale_env != nullptr) {
+        const float factor = std::strtof(scale_env, nullptr);
+        if (factor > 0.0F && factor != 1.0F) { ops::scale_bf16(output, factor, stream); }
+    }
     }
     if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
         // A constant embedding here means the vision tower never sees the patch colours; a varying
