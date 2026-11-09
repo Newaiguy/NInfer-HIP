@@ -248,6 +248,15 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
         throw std::logic_error("Vision patch writer exceeded its allocation");
     }
     const auto& lut            = normalization_lut();
+    // The tower reads the three payload channels in a rotated order; the permutation below restores
+    // a straight R, G, B source order and is enabled when the caller asks for it.
+    int channel_source[3] = {0, 1, 2};
+    if (const char* mode = std::getenv("NINFER_MEDIA_CHANNEL");
+        mode != nullptr && mode[0] == 'b') {
+        channel_source[0] = 2;
+        channel_source[1] = 0;
+        channel_source[2] = 1;
+    }
     std::uint16_t* destination = out.data() + cursor;
     std::size_t local          = 0;
     for (int channel = 0; channel < 3; ++channel) {
@@ -259,7 +268,7 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
                     (static_cast<std::size_t>(grid_y * kPatch + y) * frame.width +
                      grid_x * kPatch) *
                         3 +
-                    channel;
+                    channel_source[channel];
                 for (int x = 0; x < kPatch; ++x) {
                     destination[local++] = lut[source[static_cast<std::size_t>(x) * 3]];
                 }
