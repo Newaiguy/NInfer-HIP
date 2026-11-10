@@ -707,6 +707,28 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 Tensor qkv = layout.qkv.bind(backing);
                 {
                     Tensor h = layout.attention_norm.bind(backing);
+                    if (std::getenv("NINFER_VISION_NORM_PLUS_ONE") != nullptr) {
+                        static std::set<std::size_t> plus_one_done;
+                        if (plus_one_done.insert(layer).second) {
+                            for (const Tensor& w : {block.norm1.weight, block.norm2.weight}) {
+                                const std::size_t wn = static_cast<std::size_t>(w.ne[0]);
+                                std::vector<std::uint16_t> hw(wn);
+                                (void)cudaMemcpy(hw.data(), w.data, wn * sizeof(std::uint16_t),
+                                                 cudaMemcpyDeviceToHost);
+                                for (std::size_t i = 0; i < wn; ++i) {
+                                    const std::uint32_t bits = static_cast<std::uint32_t>(hw[i]) << 16;
+                                    float value = 0.0F;
+                                    std::memcpy(&value, &bits, sizeof(float));
+                                    value += 1.0F;
+                                    std::uint32_t out = 0;
+                                    std::memcpy(&out, &value, sizeof(float));
+                                    hw[i] = static_cast<std::uint16_t>(out >> 16);
+                                }
+                                (void)cudaMemcpy(const_cast<void*>(w.data), hw.data(),
+                                                 wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                            }
+                        }
+                    }
                     ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
                     if (layer == 0) { dump_bf16("l0_norm1", h); }
                     project(h, block.qkv, qkv, layout.qkv_scratch);
@@ -865,7 +887,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             }
                 project(h, block.fc1, up, layout.up_scratch);
             }
-            ops::add_bias(block.fc1_bias, up, stream);
+            if (std::getenv("NINFER_VISION_NO_FC1_BIAS") == nullptr) {
+                ops::add_bias(block.fc1_bias, up, stream);
+            }
             if (layer == 0) { dump_bf16("l0_up", up); }
             ops::gelu(up, ops::GeluMode::Tanh, stream);
             project(up, block.fc2, down, layout.down_scratch);
@@ -919,6 +943,32 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(tokens64));
         Tensor normalized = layout.normalized.bind(backing);
+        dump_bf16("tower_out", x);
+        if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "[vision-merge] x ne=%lld,%lld nb=%lld,%lld norm ne=%lld,%lld nb=%lld,%lld "
+                         "tokens=%zu\n",
+                         static_cast<long long>(x.ne[0]), static_cast<long long>(x.ne[1]),
+                         static_cast<long long>(x.nb[0]), static_cast<long long>(x.nb[1]),
+                         static_cast<long long>(normalized.ne[0]),
+                         static_cast<long long>(normalized.ne[1]),
+                         static_cast<long long>(normalized.nb[0]),
+                         static_cast<long long>(normalized.nb[1]), tokens);
+            std::fflush(stderr);
+        }
+        if (const char* mn_env = std::getenv("NINFER_VISION_MERGER_NORM_UNIT"); mn_env != nullptr) {
+            static bool merger_norm_done = false;
+            if (!merger_norm_done) {
+                merger_norm_done = true;
+                const std::size_t wn = static_cast<std::size_t>(parameters_.merger_norm.weight.ne[0]);
+                std::vector<std::uint16_t> hw(wn, static_cast<std::uint16_t>(0x3F80U));
+                std::vector<std::uint16_t> hb(wn, static_cast<std::uint16_t>(0x0000U));
+                (void)cudaMemcpy(const_cast<void*>(parameters_.merger_norm.weight.data), hw.data(),
+                                 wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                (void)cudaMemcpy(const_cast<void*>(parameters_.merger_norm.bias.data), hb.data(),
+                                 wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+            }
+        }
         ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
                         normalized, stream);
         Tensor merged = normalized.view({dimension(config_.merger_width()), tokens});
@@ -928,6 +978,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         ops::gelu(hidden, ops::GeluMode::Exact, stream);
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
+        dump_bf16("merged_out", output);
     // The tower output is roughly two hundred times wider than a text embedding, so splicing it at
     // full amplitude drowns the prompt and the model falls back to its text prior alone. 0.1 keeps
     // the features readable while landing close enough to the embedding range to be attributed.
