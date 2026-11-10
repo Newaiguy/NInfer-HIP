@@ -33,6 +33,51 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
+struct VisionStreamEntry {
+    Weight* target = nullptr;
+    std::vector<std::uint16_t> host;
+};
+
+std::vector<VisionStreamEntry>& vision_stream_entries() {
+    static std::vector<VisionStreamEntry> entries;
+    return entries;
+}
+
+void*& vision_stream_staging() {
+    static void* staging = nullptr;
+    return staging;
+}
+
+std::size_t& vision_stream_staging_bytes() {
+    static std::size_t bytes = 0;
+    return bytes;
+}
+
+// Streams one bf16 tensor into a single reused device buffer: a bf16 vision tower then costs about
+// one tensor of VRAM (47 MB) instead of the whole 0.91 GB weight set.
+void ensure_vision_weight_upload(Weight& weight) {
+    for (auto& entry : vision_stream_entries()) {
+        if (entry.target != &weight || entry.host.empty()) { continue; }
+        const std::size_t bytes = entry.host.size() * sizeof(std::uint16_t);
+        if (vision_stream_staging_bytes() < bytes) {
+            if (vision_stream_staging() != nullptr) { (void)cudaFree(vision_stream_staging()); }
+            void* fresh = nullptr;
+            if (cudaMalloc(&fresh, bytes) != cudaSuccess) { return; }
+            vision_stream_staging()     = fresh;
+            vision_stream_staging_bytes() = bytes;
+        }
+        // The previous layer still reads this buffer on the compute stream, so the overwrite has to
+        // wait for it; the tower runs once per image, so a device barrier here is affordable.
+        (void)cudaDeviceSynchronize();
+        void* device = vision_stream_staging();
+        (void)cudaMemcpy(device, entry.host.data(), bytes, cudaMemcpyHostToDevice);
+        weight.payload = device;
+        weight.qdata   = device;
+        return;
+    }
+}
+
+
 std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
     if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b) {
         throw std::overflow_error(std::string("Vision ") + label + " overflows size_t");
@@ -362,13 +407,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                         std::fclose(fp);
                         if (got != host.size()) { continue; }
                         void* device = nullptr;
-                        if (cudaMalloc(&device, want * sizeof(std::uint16_t)) != cudaSuccess) { continue; }
-                        (void)cudaMemcpy(device, host.data(), want * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
                         Weight* writable          = const_cast<Weight*>(merged);
                         writable->qtype           = QType::BF16;
-                        writable->payload         = device;
+                        writable->payload         = nullptr;
                         writable->payload_bytes   = want * sizeof(std::uint16_t);
-                        writable->qdata           = device;
+                        writable->qdata           = nullptr;
                         writable->qhigh           = nullptr;
                         writable->scales          = nullptr;
                         writable->n               = static_cast<std::int32_t>(rows);
@@ -376,6 +419,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                         writable->group           = 0;
                         writable->padded_shape[0] = static_cast<std::int32_t>(rows);
                         writable->padded_shape[1] = static_cast<std::int32_t>(cols);
+                    vision_stream_entries().push_back(VisionStreamEntry{writable, std::move(host)});
                         ++applied;
                         continue;
                     }
@@ -403,14 +447,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                     const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
                     std::fclose(fp);
                     if (got != host.size()) { continue; }
-                    void* device = nullptr;
-                    if (cudaMalloc(&device, want * sizeof(std::uint16_t)) != cudaSuccess) { continue; }
-                    (void)cudaMemcpy(device, host.data(), want * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
                     Weight* writable          = const_cast<Weight*>(target);
                     writable->qtype           = QType::BF16;
-                    writable->payload         = device;
+                    writable->payload         = nullptr;
                     writable->payload_bytes   = want * sizeof(std::uint16_t);
-                    writable->qdata           = device;
+                    writable->qdata           = nullptr;
                     writable->qhigh           = nullptr;
                     writable->scales          = nullptr;
                     writable->n               = static_cast<std::int32_t>(rows);
@@ -418,6 +459,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                     writable->group           = 0;
                     writable->padded_shape[0] = static_cast<std::int32_t>(rows);
                     writable->padded_shape[1] = static_cast<std::int32_t>(cols);
+                    vision_stream_entries().push_back(VisionStreamEntry{writable, std::move(host)});
                     ++applied;
                 }
             }
@@ -434,6 +476,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
                              const LayoutRegion& region) {
         WorkspaceArena scratch(region.bind(backing));
+        ensure_vision_weight_upload(const_cast<Weight&>(p.weight));
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
         if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
             static int weight_probe = 0;
