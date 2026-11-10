@@ -326,6 +326,72 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     // past the real token count. Leftover bytes from a previous image would land in those lanes and
     // poison the layer 0 softmax (observed as NaNs and drifting answers on the second request), so
     // the encode starts from a zeroed arena every time.
+    static bool vision_override_applied = false;
+    if (!vision_override_applied) {
+        vision_override_applied = true;
+        if (const char* root = std::getenv("NINFER_VISION_WEIGHTS"); root != nullptr) {
+            const std::string manifest_path = std::string(root) + "\\manifest.tsv";
+            std::FILE* manifest = std::fopen(manifest_path.c_str(), "rb");
+            int applied = 0;
+            if (manifest != nullptr) {
+                char line[512];
+                while (std::fgets(line, sizeof(line), manifest) != nullptr) {
+                    if (line[0] == '#' || line[0] == '\n') { continue; }
+                    char fname[256] = {0};
+                    long long elems = 0;
+                    unsigned layer_index = 0;
+                    char suffix[64] = {0};
+                    if (std::sscanf(line, "vision/layers/%u/%63s %255s", &layer_index, suffix, fname) == 3) {
+                        if (layer_index >= parameters_.layers.size()) { continue; }
+                        auto& block = parameters_.layers[layer_index];
+                        const Weight* target = nullptr;
+                        if (std::strcmp(suffix, "attention/qkv") == 0) { target = &block.qkv.weight; }
+                        else if (std::strcmp(suffix, "attention/output") == 0) { target = &block.output.weight; }
+                        else if (std::strcmp(suffix, "mlp/fc1") == 0) { target = &block.fc1.weight; }
+                        else if (std::strcmp(suffix, "mlp/fc2") == 0) { target = &block.fc2.weight; }
+                        if (target == nullptr) { continue; }
+                        elems = 0;
+                        const std::string path = std::string(root) + "\\" + fname;
+                        if (std::FILE* fp = std::fopen(path.c_str(), "rb"); fp != nullptr) {
+                            const std::size_t want = static_cast<std::size_t>(target->shape[0]) *
+                                                     static_cast<std::size_t>(target->shape[1]);
+                            std::vector<std::uint16_t> host(want);
+                            const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
+                            std::fclose(fp);
+                            if (got == host.size()) {
+                                void* device = nullptr;
+                                if (cudaMalloc(&device, host.size() * sizeof(std::uint16_t)) == cudaSuccess) {
+                                    (void)cudaMemcpy(device, host.data(), host.size() * sizeof(std::uint16_t),
+                                                     cudaMemcpyHostToDevice);
+                                    Weight* writable = const_cast<Weight*>(target);
+                                    writable->qtype         = QType::BF16;
+                                    writable->payload       = device;
+                                    writable->payload_bytes = host.size() * sizeof(std::uint16_t);
+                                    writable->qdata         = device;
+                                    writable->qhigh         = nullptr;
+                                    writable->scales        = nullptr;
+                                    writable->n             = writable->shape[0];
+                                    writable->k             = writable->shape[1];
+                                    writable->group         = 0;
+                                    ++applied;
+                                }
+                            }
+                        }
+                        (void)elems;
+                        continue;
+                    }
+                    char name2[256] = {0};
+                    long long count2 = 0;
+                    if (std::sscanf(line, "%255s %255s %lld", name2, fname, &count2) == 3) {
+                        (void)count2;
+                    }
+                }
+                std::fclose(manifest);
+            }
+            std::fprintf(stderr, "[vision-ovr] applied %d tensors from %s\n", applied, root);
+            std::fflush(stderr);
+        }
+    }
     (void)cudaMemsetAsync(backing.data, 0, layout.bytes, stream);
 
     const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
