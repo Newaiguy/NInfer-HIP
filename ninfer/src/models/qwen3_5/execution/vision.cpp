@@ -28,6 +28,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <fstream>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -323,16 +324,27 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto tokens   = static_cast<std::int32_t>(tokens64);
     cudaStream_t stream = ctx_.stream;
     static bool vision_override_applied = false;
-    if (!vision_override_applied) {
+    if (!vision_override_applied && !parameters_.layers.empty()) {
         vision_override_applied = true;
         if (const char* root = std::getenv("NINFER_VISION_WEIGHTS"); root != nullptr) {
             const std::string manifest_path = std::string(root) + "\\manifest.tsv";
-            std::FILE* manifest = std::fopen(manifest_path.c_str(), "rb");
+            std::vector<std::string> manifest_lines;
+            {
+                std::ifstream manifest_stream(manifest_path);
+                std::string manifest_line;
+                while (std::getline(manifest_stream, manifest_line)) {
+                    manifest_lines.push_back(manifest_line);
+                }
+            }
+            std::fprintf(stderr, "[vision-ovr] manifest lines=%zu path=%s\n", manifest_lines.size(),
+                         manifest_path.c_str());
+            std::fflush(stderr);
             int applied = 0;
-            if (manifest != nullptr) {
+            if (!manifest_lines.empty()) {
                 char line[512];
-                while (std::fgets(line, sizeof(line), manifest) != nullptr) {
-                    if (line[0] == '#' || line[0] == '\n') { continue; }
+                for (const std::string& source_line : manifest_lines) {
+                    std::snprintf(line, sizeof(line), "%s", source_line.c_str());
+                    if (line[0] == '#' || line[0] == '\n' || line[0] == '\0') { continue; }
                     char merger_file[256] = {0};
                     if (std::strncmp(line, "vision/merger/", 14) == 0 &&
                         std::sscanf(line, "vision/merger/%*63s %255s", merger_file) == 1) {
@@ -408,7 +420,6 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                     writable->padded_shape[1] = static_cast<std::int32_t>(cols);
                     ++applied;
                 }
-                std::fclose(manifest);
             }
             std::fprintf(stderr, "[vision-ovr] applied %d tensors from %s\n", applied, root);
             std::fflush(stderr);
@@ -424,6 +435,18 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                              const LayoutRegion& region) {
         WorkspaceArena scratch(region.bind(backing));
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
+        if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
+            static int weight_probe = 0;
+            if (weight_probe < 6) {
+                ++weight_probe;
+                std::fprintf(stderr, "[vision-wp] qtype=%d n=%d k=%d payload=%p pad=%d,%d\n",
+                             static_cast<int>(p.weight.qtype), static_cast<int>(p.weight.n),
+                             static_cast<int>(p.weight.k), p.weight.payload,
+                             static_cast<int>(p.weight.padded_shape[0]),
+                             static_cast<int>(p.weight.padded_shape[1]));
+                std::fflush(stderr);
+            }
+        }
     };
     const auto nan_scan = [&](const Tensor& value, const char* tag) {
         if (std::getenv("NINFER_VISION_NAN") == nullptr) { return; }

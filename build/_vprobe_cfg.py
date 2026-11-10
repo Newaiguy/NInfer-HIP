@@ -40,7 +40,8 @@ def main():
     for name in cases:
         proc = subprocess.Popen(
             [EXE, MODEL, "--ctx", "8192", "--kv", "rk4v4-e8", "--port", str(PORT), "--vision", "1"],
-            cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+            stderr=open(os.path.join(ROOT, "build", "_vprobe.err"), "ab"),
         )
         try:
             if not wait_health():
