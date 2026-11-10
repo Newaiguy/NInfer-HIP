@@ -251,11 +251,19 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
     // The tower reads the three payload channels in a rotated order; the permutation below restores
     // a straight R, G, B source order and is enabled when the caller asks for it.
     int channel_source[3] = {0, 1, 2};
-    if (const char* mode = std::getenv("NINFER_MEDIA_CHANNEL");
-        mode != nullptr && mode[0] == 'b') {
-        channel_source[0] = 2;
-        channel_source[1] = 0;
-        channel_source[2] = 1;
+    if (const char* mode = std::getenv("NINFER_MEDIA_CHANNEL"); mode != nullptr) {
+        // Each digit names the source channel that lands in that payload slot, so "bgr" writes the
+        // source blue plane into slot 0. Sweeping all six permutations finds the order the tower
+        // actually expects without touching the maths.
+        static const char* const kPermutations[6] = {"rgb", "rbg", "grb", "gbr", "brg", "bgr"};
+        for (const char* candidate : kPermutations) {
+            if (std::strncmp(mode, candidate, 3) == 0) {
+                for (int slot = 0; slot < 3; ++slot) {
+                    channel_source[slot] = candidate[slot] == 'r' ? 0 : (candidate[slot] == 'g' ? 1 : 2);
+                }
+                break;
+            }
+        }
     }
     std::uint16_t* destination = out.data() + cursor;
     std::size_t local          = 0;
