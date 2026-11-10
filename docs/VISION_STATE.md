@@ -139,7 +139,25 @@ llama-kvmem-server.exe -m E:\ninfer-models\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf `
 
 结论：默认权重仍是九图最好的一档（4/9），上述开关全部保持默认关闭。
 
-## 7. 相关提交
+## 8. 明天从这里开始（2026-11-11）
+
+1. **先把测法固定**：`build\_req_half.json` 等请求体没写采样参数，同一配置连跑三次得到
+   white / black / black。所有对照实验前必须先设 `temperature=0`（或固定 seed），否则
+   "连跑两次对"不能算通过。
+2. **离群值来源**：`merged_out` 在 `post_ln` 打开后 min 反而到 −752。下一步按张量逐个量：
+   `position_embedding`（[1152,2304]，量级）→ patch+pos 相加后的 `emb_pre` 分布 →
+   最后一块的 `tower_out`（当前 std 19.9）。若 `tower_out` 已经爆，问题在塔内；
+   若 `tower_out` 正常而合并后爆，问题在 merger 的 LayerNorm 输入口径。
+3. **等价性验证的替代路径**：llama 能答对但拿不到中间张量；可以考虑用 `build\_mkvision_bf16.py`
+   导出的 328 个张量在 numpy 里把 27 层塔重算一遍（每层 196 token、1152 维，成本很低），
+   与引擎 dump 的 `l0_qkv`、`tower_out` 逐层对拍，就能定位到哪一层开始分叉。
+4. 视觉修好之前，服务端/多模态**不做发布**（发布需用户单独授权）。
+
+## 9. 相关提交（续）
+
+- `a157b32`/`fedf218` `docs/VISION_STATE.md` 建立并补实验记录
+- `26cf917`/`304f1bf` 导出并加载 post_ln（`NINFER_VISION_POST_LN` 门控，默认关）
+
 
 - `27ccfd5` 保留 `tower_out` dump 与三个 norm/bias 开关
 - `18bdd19` `NINFER_MEDIA_CHANNEL` 支持六种通道置换
