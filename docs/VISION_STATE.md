@@ -70,7 +70,18 @@ rel = mean|a-b| / mean|a|      # 只看 merged_out（27 层塔 + 合并层之后
 2. 若 artifact 确实不是从 mmproj 转来的，直接用 mmproj 重建整个视觉分量（`build\_mkvision_bf16.py` 已能导出线性层，需补 norm / bias / patch_embedding）；
 3. 若确认是同一份权重，则重点查 `temporal_patch_size=2` 的卷积口径（两帧是否应求和/取均值而不是拼接）。
 
-## 6. 相关提交
+## 6. 追加实验（同日更晚，均为单次九图，均无效）
+
+| 实验 | 结果 |
+|---|---|
+| `NINFER_VISION_EMB_SCALE=0.5`（把两帧卷积和平均回来） | 更差：`quad4` 四色全乱、`big_tl`/`big_tr` 描述成"黑底白字"、`red`→Blue |
+| `NINFER_MEDIA_CHANNEL=rbg` / `brg` 等六种置换 | 三色竖条能答对，但 `big_tr`/`corner_tr` 报"看不到红方块"，`quad4` 左列红蓝互换 |
+| `NINFER_VISION_SEG1=1`（关跨 patch 注意力） | 塌缩幅度不变，排除注意力 |
+| `NINFER_VISION_NORM_PLUS_ONE=1`（LN 用 1+w） | 0.0108，无效 |
+
+结论：默认权重仍是九图最好的一档（4/9），上述开关全部保持默认关闭。
+
+## 7. 相关提交
 
 - `27ccfd5` 保留 `tower_out` dump 与三个 norm/bias 开关
 - `18bdd19` `NINFER_MEDIA_CHANNEL` 支持六种通道置换
