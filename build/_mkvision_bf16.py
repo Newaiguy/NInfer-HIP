@@ -42,6 +42,9 @@ def main():
         write(p + "mlp/fc1", get("v.blk.%d.ffn_up.weight" % i))
         write(p + "mlp/fc2", get("v.blk.%d.ffn_down.weight" % i))
 
+    write("vision/merger/fc1", get("mm.0.weight"))
+    write("vision/merger/fc2", get("mm.2.weight"))
+
     with open(os.path.join(OUT, "manifest.tsv"), "w", encoding="utf-8") as fp:
         fp.write("# name\tfile\telems\n")
         for name, fname, count in files:

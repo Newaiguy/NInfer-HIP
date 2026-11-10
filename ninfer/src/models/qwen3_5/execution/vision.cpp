@@ -322,6 +322,98 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     const auto patches  = static_cast<std::int32_t>(patches64);
     const auto tokens   = static_cast<std::int32_t>(tokens64);
     cudaStream_t stream = ctx_.stream;
+    static bool vision_override_applied = false;
+    if (!vision_override_applied) {
+        vision_override_applied = true;
+        if (const char* root = std::getenv("NINFER_VISION_WEIGHTS"); root != nullptr) {
+            const std::string manifest_path = std::string(root) + "\\manifest.tsv";
+            std::FILE* manifest = std::fopen(manifest_path.c_str(), "rb");
+            int applied = 0;
+            if (manifest != nullptr) {
+                char line[512];
+                while (std::fgets(line, sizeof(line), manifest) != nullptr) {
+                    if (line[0] == '#' || line[0] == '\n') { continue; }
+                    char merger_file[256] = {0};
+                    if (std::strncmp(line, "vision/merger/", 14) == 0 &&
+                        std::sscanf(line, "vision/merger/%*63s %255s", merger_file) == 1) {
+                        const Weight* merged = std::strstr(line, "fc1") != nullptr
+                                                   ? &parameters_.merger_fc1.weight
+                                                   : &parameters_.merger_fc2.weight;
+                        const std::size_t rows = static_cast<std::size_t>(merged->shape[0]);
+                        const std::size_t cols = static_cast<std::size_t>(merged->shape[1]);
+                        const std::size_t want = rows * cols;
+                        const std::string path = std::string(root) + "\\" + merger_file;
+                        std::FILE* fp = std::fopen(path.c_str(), "rb");
+                        if (fp == nullptr) { continue; }
+                        std::vector<std::uint16_t> host(want);
+                        const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
+                        std::fclose(fp);
+                        if (got != host.size()) { continue; }
+                        void* device = nullptr;
+                        if (cudaMalloc(&device, want * sizeof(std::uint16_t)) != cudaSuccess) { continue; }
+                        (void)cudaMemcpy(device, host.data(), want * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                        Weight* writable          = const_cast<Weight*>(merged);
+                        writable->qtype           = QType::BF16;
+                        writable->payload         = device;
+                        writable->payload_bytes   = want * sizeof(std::uint16_t);
+                        writable->qdata           = device;
+                        writable->qhigh           = nullptr;
+                        writable->scales          = nullptr;
+                        writable->n               = static_cast<std::int32_t>(rows);
+                        writable->k               = static_cast<std::int32_t>(cols);
+                        writable->group           = 0;
+                        writable->padded_shape[0] = static_cast<std::int32_t>(rows);
+                        writable->padded_shape[1] = static_cast<std::int32_t>(cols);
+                        ++applied;
+                        continue;
+                    }
+                    unsigned layer_index = 0;
+                    char suffix[64] = {0};
+                    char fname[256] = {0};
+                    if (std::sscanf(line, "vision/layers/%u/%63s %255s", &layer_index, suffix, fname) != 3) {
+                        continue;
+                    }
+                    if (layer_index >= parameters_.layers.size()) { continue; }
+                    auto& block = parameters_.layers[layer_index];
+                    const Weight* target = nullptr;
+                    if (std::strcmp(suffix, "attention/qkv") == 0) { target = &block.qkv.weight; }
+                    else if (std::strcmp(suffix, "attention/output") == 0) { target = &block.output.weight; }
+                    else if (std::strcmp(suffix, "mlp/fc1") == 0) { target = &block.fc1.weight; }
+                    else if (std::strcmp(suffix, "mlp/fc2") == 0) { target = &block.fc2.weight; }
+                    if (target == nullptr) { continue; }
+                    const std::size_t rows = static_cast<std::size_t>(target->shape[0]);
+                    const std::size_t cols = static_cast<std::size_t>(target->shape[1]);
+                    const std::size_t want = rows * cols;
+                    const std::string path = std::string(root) + "\\" + fname;
+                    std::FILE* fp = std::fopen(path.c_str(), "rb");
+                    if (fp == nullptr) { continue; }
+                    std::vector<std::uint16_t> host(want);
+                    const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
+                    std::fclose(fp);
+                    if (got != host.size()) { continue; }
+                    void* device = nullptr;
+                    if (cudaMalloc(&device, want * sizeof(std::uint16_t)) != cudaSuccess) { continue; }
+                    (void)cudaMemcpy(device, host.data(), want * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                    Weight* writable          = const_cast<Weight*>(target);
+                    writable->qtype           = QType::BF16;
+                    writable->payload         = device;
+                    writable->payload_bytes   = want * sizeof(std::uint16_t);
+                    writable->qdata           = device;
+                    writable->qhigh           = nullptr;
+                    writable->scales          = nullptr;
+                    writable->n               = static_cast<std::int32_t>(rows);
+                    writable->k               = static_cast<std::int32_t>(cols);
+                    writable->group           = 0;
+                    writable->padded_shape[0] = static_cast<std::int32_t>(rows);
+                    writable->padded_shape[1] = static_cast<std::int32_t>(cols);
+                    ++applied;
+                }
+                std::fclose(manifest);
+            }
+            std::fprintf(stderr, "[vision-ovr] applied %d tensors from %s\n", applied, root);
+            std::fflush(stderr);
+        }
+    }
     // The workspace is reused across requests, and the vision attention tiles read a padded tail
     // past the real token count. Leftover bytes from a previous image would land in those lanes and
     // poison the layer 0 softmax (observed as NaNs and drifting answers on the second request), so
