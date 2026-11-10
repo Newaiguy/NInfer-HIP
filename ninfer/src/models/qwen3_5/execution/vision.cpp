@@ -407,6 +407,19 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                         const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
                         std::fclose(fp);
                         if (got != host.size()) { continue; }
+                        // The binder hands back (in, out) for this tensor while every other layer is
+                        // (out, in); a transposed matrix turns the colour channels into noise.
+                        const std::size_t out_dim =
+                            static_cast<std::size_t>(parameters_.patch_embedding_bias.ne[0]);
+                        if (cols != out_dim && rows == out_dim) {
+                            std::vector<std::uint16_t> flipped(want);
+                            for (std::size_t r = 0; r < rows; ++r) {
+                                for (std::size_t c = 0; c < cols; ++c) {
+                                    flipped[c * rows + r] = host[r * cols + c];
+                                }
+                            }
+                            host.swap(flipped);
+                        }
                         Weight* writable          = const_cast<Weight*>(patch);
                         writable->qtype           = QType::BF16;
                         writable->payload         = nullptr;
