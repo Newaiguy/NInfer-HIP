@@ -393,6 +393,36 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 for (const std::string& source_line : manifest_lines) {
                     std::snprintf(line, sizeof(line), "%s", source_line.c_str());
                     if (line[0] == '#' || line[0] == '\n' || line[0] == '\0') { continue; }
+                    char patch_file[256] = {0};
+                    if (std::strncmp(line, "vision/patch_embedding", 22) == 0 &&
+                        std::sscanf(line, "vision/patch_embedding %255s", patch_file) == 1) {
+                        const Weight* patch = &parameters_.patch_embedding.weight;
+                        const std::size_t rows = static_cast<std::size_t>(patch->shape[0]);
+                        const std::size_t cols = static_cast<std::size_t>(patch->shape[1]);
+                        const std::size_t want = rows * cols;
+                        const std::string path = std::string(root) + "\\" + patch_file;
+                        std::FILE* fp = std::fopen(path.c_str(), "rb");
+                        if (fp == nullptr) { continue; }
+                        std::vector<std::uint16_t> host(want);
+                        const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), host.size(), fp);
+                        std::fclose(fp);
+                        if (got != host.size()) { continue; }
+                        Weight* writable          = const_cast<Weight*>(patch);
+                        writable->qtype           = QType::BF16;
+                        writable->payload         = nullptr;
+                        writable->payload_bytes   = want * sizeof(std::uint16_t);
+                        writable->qdata           = nullptr;
+                        writable->qhigh           = nullptr;
+                        writable->scales          = nullptr;
+                        writable->n               = static_cast<std::int32_t>(rows);
+                        writable->k               = static_cast<std::int32_t>(cols);
+                        writable->group           = 0;
+                        writable->padded_shape[0] = static_cast<std::int32_t>(rows);
+                        writable->padded_shape[1] = static_cast<std::int32_t>(cols);
+                        vision_stream_entries().push_back(VisionStreamEntry{writable, std::move(host)});
+                        ++applied;
+                        continue;
+                    }
                     char merger_file[256] = {0};
                     if (std::strncmp(line, "vision/merger/", 14) == 0 &&
                         std::sscanf(line, "vision/merger/%*63s %255s", merger_file) == 1) {
@@ -524,6 +554,21 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                       static_cast<std::uint64_t>(patches64));
         copy_host(control.position_ids.data(), position_ids, stream);
         copy_host(item.patches.data(), patch_bf16, stream);
+        if (const char* dump_path = std::getenv("NINFER_VISION_DUMP"); dump_path != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            const std::size_t count = static_cast<std::size_t>(patch_bf16.ne[0]) *
+                                      static_cast<std::size_t>(patch_bf16.ne[1]);
+            std::vector<std::uint16_t> raw_patches(count);
+            (void)cudaMemcpy(raw_patches.data(), patch_bf16.data, count * sizeof(std::uint16_t),
+                             cudaMemcpyDeviceToHost);
+            std::ofstream patch_file(std::string(dump_path) + "\\patches_in.f32", std::ios::binary);
+            for (const std::uint16_t raw16 : raw_patches) {
+                const std::uint32_t bits = static_cast<std::uint32_t>(raw16) << 16;
+                float value = 0.0F;
+                std::memcpy(&value, &bits, sizeof(value));
+                patch_file.write(reinterpret_cast<const char*>(&value), sizeof(value));
+            }
+        }
         if (std::getenv("NINFER_VISION_NAN") != nullptr) {
             (void)cudaStreamSynchronize(stream);
             const std::size_t np = static_cast<std::size_t>(patch_bf16.ne[0]) * static_cast<std::size_t>(patch_bf16.ne[1]);
@@ -539,6 +584,15 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         }
         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
         ops::add_bias(parameters_.patch_embedding_bias, x, stream);
+        // The payload carries two identical frames for a still image, so the temporal axis doubles the
+        // convolution sum. Averaging the frames back keeps the embedding on the scale the tower was
+        // trained at.
+        if (const char* emb_env = std::getenv("NINFER_VISION_EMB_SCALE"); emb_env != nullptr) {
+            const float emb_factor = std::strtof(emb_env, nullptr);
+            if (emb_factor > 0.0F && emb_factor != 1.0F) {
+                ops::scale_bf16(x, emb_factor, stream);
+            }
+        }
         nan_scan(x, "embed");
         // The artifact records the source table shape [rows,hidden], while Tensor's
         // contiguous matrix convention is [inner,columns]. The payload is already
@@ -626,6 +680,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             std::fclose(fp);
         }
     };
+    if (dump_dir != nullptr) { dump_bf16("emb_pre", x); }
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));

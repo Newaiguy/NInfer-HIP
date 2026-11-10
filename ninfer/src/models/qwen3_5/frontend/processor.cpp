@@ -731,18 +731,29 @@ void assign_positions(ProcessedInput& output,
         const bool pos_zero  = zero_env == nullptr || zero_env[0] != '0';
         if (std::getenv("NINFER_BUILD_MARKER") != nullptr) { std::fprintf(stderr, "[vision-build] marker v1\n"); }
         const std::int32_t hw_base = pos_zero ? 0 : current;
-        std::size_t index = run.tokens.begin;
+        // Tokens are merged cells in raster order; the axis ids therefore advance by one per cell.
+        const char* swap_env = std::getenv("NINFER_VISION_HW_SWAP");
+        const bool swap_hw   = swap_env == nullptr || swap_env[0] != '0';
+        std::size_t index    = run.tokens.begin;
         for (int y = 0; y < gh; ++y) {
             for (int x = 0; x < gw; ++x, ++index) {
                 set(0, index, current);
-                const char* swap_env = std::getenv("NINFER_VISION_HW_SWAP");
-                const bool swap_hw = swap_env == nullptr || swap_env[0] != '0';
                 set(1, index, hw_base + (swap_hw ? x : y));
                 set(2, index, hw_base + (swap_hw ? y : x));
                 maximum = std::max({maximum, current, hw_base + y, hw_base + x});
             }
         }
-        current += std::max(gh, gw);
+        // Only the temporal axis advances across a media item: the reference indexes the image tokens
+        // at the text cursor and resumes text one temporal step later, not after the whole grid.
+        const char* tstep_env = std::getenv("NINFER_VISION_TSTEP");
+        if (tstep_env != nullptr && std::strcmp(tstep_env, "grid") == 0) {
+            current += std::max(gh, gw);
+        } else {
+            const std::int32_t tstep = tstep_env == nullptr
+                                           ? item.grid.t
+                                           : std::max(1, static_cast<int>(std::strtol(tstep_env, nullptr, 10)));
+            current += tstep;
+        }
         cursor = end;
     }
     assign_text(cursor, length);
