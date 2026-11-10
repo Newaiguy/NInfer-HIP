@@ -1,5 +1,54 @@
 # 交接：多模态与 API 服务端（2026-11-09 收工）
 
+## 对照结果（2026-11-10 已跑完：模型没问题，是我们的视觉路径有问题）
+
+llama.cpp + mmproj 跑同一批图（同一批 `_req_*.json` 的 image data URL，max_tokens=80）：
+
+| 用例 | 参考实现 | 我们的引擎 |
+|---|---|---|
+| quad4 四象限 | Red/Green/Blue/Yellow ✅ | 4/4 ✅（默认 scale 0.1 + hw swap） |
+| big_tl 左上红块 | top-left ✅ | top-left ✅ |
+| big_tr 右上红块 | top-right ✅ | top-left ❌ |
+| big_bl 左下红块 | bottom-left ✅ | top-left ❌ |
+| corner TL | top-left ✅ | top-left ✅ |
+| corner_tr TR | top-right ✅ | top-left ❌ |
+| bars 三色条 | Red, green, blue ✅ | black, red, green ❌ |
+| red 纯红 | Red ✅ | Black ❌ |
+| blue 纯蓝 | Blue ✅ | Gray ❌ |
+
+参考 9/9、我们 3/9 ⇒ 视觉权重本身没问题，bug 在我们侧（塔数值或注入）。
+
+### mmproj 加载坑（必踩）
+
+`--mmproj "S:\NLP自然语言\mmproj-Qwen3.8-27B-BF16.gguf"` 报
+`gguf_init_from_file: failed to open GGUF file ... (No such file or directory)` ——
+**llama.cpp 在 Windows 上用 fopen 打开路径，非 ASCII 路径打不开**。
+必须先复制到纯 ASCII 路径：`build\mmproj-qwen3.8-27b-bf16.gguf`（931,146,528 B）再传。
+
+### mmproj 元信息（可直接当规格对照）
+
+```
+clip.vision.image_size = 768   patch_size = 16   embedding_length = 1152
+block_count = 27   head_count = 16   feed_forward_length = 4304
+projection_dim = 5120   spatial_merge_size = 2   use_gelu = 1
+layer_norm_epsilon = 1e-06   is_deepstack_layers = 全 0
+v.position_embd.weight = [1152, 2304]     (48x48 = 768/16)
+v.blk.N.attn_qkv.weight = [1152, 3456]    (融合 QKV，无 q/k norm)
+v.blk.N.ffn_up.weight = [1152, 4304]      ffn_down = [4304, 1152]
+mm.0.weight = [4608, 4608]   mm.2.weight = [4608, 5120]
+```
+
+注意 `image_size = 768`：参考实现的位置编码网格是 48×48=2304（与我们 `[vision-pos] table=2304` 吻合），
+但实际推理图是 448（28×28 patch）。
+
+### 下一步（明天第一件事）
+
+我们的塔残差 std 从层 17 起涨到 49，且必须靠 `NINFER_VISION_SCALE=0.1` 才能出正确颜色 ——
+这个补偿本身就说明塔内数值已经错了。优先查三点：
+1. `v.blk.N.attn_qkv` 拆成 q/k/v 的顺序（参考是融合 3456，我们分开三个参数，映射可能错位）；
+2. `attn_out` / `ffn_down` 的残差与 norm 顺序（pre-norm vs post-norm）；
+3. merger 的 `mm.0`/`mm.2` 与 gelu 的位置、以及 `v.post_ln` 是否被用上。
+
 ## 明天第一件事：跑 llama.cpp 视觉对照
 
 mmproj 已确认存在（用户提供）：
