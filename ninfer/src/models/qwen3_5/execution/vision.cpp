@@ -59,13 +59,16 @@ void ensure_vision_weight_upload(Weight& weight) {
     for (auto& entry : vision_stream_entries()) {
         if (entry.target != &weight || entry.host.empty()) { continue; }
         const std::size_t bytes = entry.host.size() * sizeof(std::uint16_t);
-        if (vision_stream_staging_bytes() < bytes) {
-            if (vision_stream_staging() != nullptr) { (void)cudaFree(vision_stream_staging()); }
+        // The staging buffer is allocated once and never released: freeing device memory that the
+        // compute stream may still be reading wedges the driver.
+        if (vision_stream_staging() == nullptr) {
             void* fresh = nullptr;
-            if (cudaMalloc(&fresh, bytes) != cudaSuccess) { return; }
-            vision_stream_staging()     = fresh;
-            vision_stream_staging_bytes() = bytes;
+            constexpr std::size_t kStagingCapacity = 96U * 1024U * 1024U;
+            if (cudaMalloc(&fresh, kStagingCapacity) != cudaSuccess) { return; }
+            vision_stream_staging()       = fresh;
+            vision_stream_staging_bytes() = kStagingCapacity;
         }
+        if (vision_stream_staging_bytes() < bytes) { return; }
         // The previous layer still reads this buffer on the compute stream, so the overwrite has to
         // wait for it; the tower runs once per image, so a device barrier here is affordable.
         (void)cudaDeviceSynchronize();
@@ -477,6 +480,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                              const LayoutRegion& region) {
         WorkspaceArena scratch(region.bind(backing));
         ensure_vision_weight_upload(const_cast<Weight&>(p.weight));
+        if (p.weight.payload == nullptr) {
+            throw std::runtime_error("vision linear: weight payload is not resident");
+        }
         ops::linear(x, p.weight, out, p.policy, scratch, stream);
         if (std::getenv("NINFER_VISION_TRACE") != nullptr) {
             static int weight_probe = 0;
