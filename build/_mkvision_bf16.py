@@ -44,6 +44,19 @@ def main():
 
     write("vision/merger/fc1", get("mm.0.weight"))
     write("vision/merger/fc2", get("mm.2.weight"))
+    write("vision/post_ln_weight", get("v.post_ln.weight"))
+    write("vision/post_ln_bias", get("v.post_ln.bias"))
+
+    for i in range(depth):
+        p = "vision/layers/%d/" % i
+        write(p + "norm1_weight", get("v.blk.%d.ln1.weight" % i))
+        write(p + "norm1_bias", get("v.blk.%d.ln1.bias" % i))
+        write(p + "norm2_weight", get("v.blk.%d.ln2.weight" % i))
+        write(p + "norm2_bias", get("v.blk.%d.ln2.bias" % i))
+        write(p + "attention/qkv_bias", get("v.blk.%d.attn_qkv.bias" % i))
+        write(p + "attention/output_bias", get("v.blk.%d.attn_out.bias" % i))
+        write(p + "mlp/fc1_bias", get("v.blk.%d.ffn_up.bias" % i))
+        write(p + "mlp/fc2_bias", get("v.blk.%d.ffn_down.bias" % i))
 
     with open(os.path.join(OUT, "manifest.tsv"), "w", encoding="utf-8") as fp:
         fp.write("# name\tfile\telems\n")

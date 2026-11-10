@@ -70,6 +70,64 @@ rel = mean|a-b| / mean|a|      # 只看 merged_out（27 层塔 + 合并层之后
 2. 若 artifact 确实不是从 mmproj 转来的，直接用 mmproj 重建整个视觉分量（`build\_mkvision_bf16.py` 已能导出线性层，需补 norm / bias / patch_embedding）；
 3. 若确认是同一份权重，则重点查 `temporal_patch_size=2` 的卷积口径（两帧是否应求和/取均值而不是拼接）。
 
+## 4.1 artifact 缺了 post_ln（已确认的转换缺陷）
+
+`mmproj` 里有 `v.post_ln.weight` / `v.post_ln.bias`（都是 delta 形态：mean ≈ −0.0006、std ≈ 0.012，
+与其它 LayerNorm 一致，需按 `1+w` 使用），**artifact 里根本没有这个张量**——
+`vision/` 顶层只有 `patch_embedding`、`patch_embedding_bias`、`position_embedding`、
+`merger/{norm_weight,norm_bias,fc1,fc1_bias,fc2,fc2_bias}` 九项。
+
+后果：塔的最后一层输出没有做收尾 LayerNorm，`tower_out` std ≈ 19.9、`merged_out` 出现 −544 这种
+极值，语言模型侧被这些离群值主导，于是对纯色图给出 "White"/"Black" 这类空描述。
+
+已实现（默认关闭）：
+- `build\_mkvision_bf16.py` 现在会导出 `vision/post_ln_weight`、`vision/post_ln_bias`；
+- `vision.cpp` 的覆盖加载器认得这两个名字（weight 自动 `+1`，分配 device 缓冲）；
+- 前向里只有在 `NINFER_VISION_POST_LN=1` 时才启用（见下节：打开后反而更差，说明单补 post_ln 不够）。
+
+## 4.2 覆盖加载器现在支持的张量（manifest 名）
+
+| 名字 | 来源 | 说明 |
+|---|---|---|
+| `vision/layers/<i>/attention/qkv` | `v.blk.<i>.attn_qkv.weight` | 线性层 |
+| `vision/layers/<i>/attention/output` | `v.blk.<i>.attn_out.weight` | 线性层 |
+| `vision/layers/<i>/mlp/fc1` / `mlp/fc2` | `v.blk.<i>.ffn_up/down.weight` | 线性层 |
+| `vision/layers/<i>/norm1_weight` / `norm1_bias` / `norm2_weight` / `norm2_bias` | `v.blk.<i>.ln1/ln2.*` | weight 自动 `+1` |
+| `vision/layers/<i>/attention/qkv_bias` / `output_bias` | `v.blk.<i>.attn_qkv/attn_out.bias` | 原样拷贝 |
+| `vision/layers/<i>/mlp/fc1_bias` / `fc2_bias` | `v.blk.<i>.ffn_up/down.bias` | 原样拷贝 |
+| `vision/merger/fc1` / `fc2` | `mm.0.weight` / `mm.2.weight` | 线性层 |
+| `vision/post_ln_weight` / `post_ln_bias` | `v.post_ln.*` | weight 自动 `+1`，需 `NINFER_VISION_POST_LN=1` 才生效 |
+
+导出脚本：`python build\_mkvision_bf16.py`（328 个张量、0.913 GB，落到 `build/vision-bf16`），
+启用：`NINFER_VISION_WEIGHTS=D:\ninfer-hip-migrate\build\vision-bf16`（**必须带 n 的路径**）。
+
+## 4.3 关键教训：`NINFER_VISION_SCALE` 默认 0.1，写成 1.0 会毁掉所有实验
+
+`vision.cpp` 里 `factor = scale_env ? strtof(...) : 0.1F`。我此前多轮把 `NINFER_VISION_SCALE=1.0`
+当作"用真实权重"，实际上是把特征放大十倍灌进语言模型，答案退化成 "White"/"Black"，
+导致一整天里"开了某开关更差"的结论有相当一部分是假阴性。**以后所有 A/B 都用默认 0.1。**
+
+## 4.4 dump 里 patch 的顺序（分析 dump 必读）
+
+`patches_in` 的 784 个 patch **不是行主序**，而是 `(block_y, block_x, merge_y, merge_x)`：
+`idx = ((block_y*14 + block_x)*2 + merge_y)*2 + merge_x`，其中 `grid_y = block_y*2 + merge_y`、
+`grid_x = block_x*2 + merge_x`。按行主序去解读会得出"整行同色"的错觉（我踩过）。
+按正确顺序抽样后，`quad4` 四象限颜色与 `half`（左红右蓝）**全部与真值一致**，
+证明解码/缩放/patchify 链路完全正确。
+
+## 4.5 参照实现（oracle）现在可随时启动
+
+```powershell
+$env:PATH="D:\Qwen3-27B-Deploy-migrate\kvmem-rocm-beta2\kvmem-rocm-windows\bin;"+$env:PATH
+llama-kvmem-server.exe -m E:\ninfer-models\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf `
+  -mm D:\ninfer-hip-migrate\build\mmproj-qwen3.8-27b-bf16.gguf `
+  --device ROCm0 -ngl 99 --load-mode none --port 18200 -c 16384 -b 1024 -n 64
+```
+`mmproj` 路径必须是 ASCII（`S:\NLP自然语言\...` 会被 llama 读失败）。
+实测参照结果：`red→Red`、`blue→Blue`、`quad4→Red Green Blue Yellow`、`bars→red, green, blue`、
+`big_tl→top-left`、`big_tr→top-right`、`corner_tr→top-right`（7/7 全对）。
+用 `build\_req_<case>.json` 直接 POST 到 `http://127.0.0.1:18200/v1/chat/completions`。
+
 ## 6. 追加实验（同日更晚，均为单次九图，均无效）
 
 | 实验 | 结果 |

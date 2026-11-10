@@ -38,6 +38,13 @@ struct VisionStreamEntry {
     std::vector<std::uint16_t> host;
 };
 
+// The packaged vision tower has no final LayerNorm at all, while the reference checkpoint applies
+// one after the last block. Without it the features leave the tower roughly twenty times too wide
+// and carry huge negative outliers, which the language model turns into a flat description. The
+// two pointers below are filled from an override manifest when one supplies vision/post_ln_*.
+void* g_post_ln_weight       = nullptr;
+void* g_post_ln_bias         = nullptr;
+
 std::vector<VisionStreamEntry>& vision_stream_entries() {
     static std::vector<VisionStreamEntry> entries;
     return entries;
@@ -436,6 +443,45 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                         ++applied;
                         continue;
                     }
+                    char post_file[256] = {0};
+                    char post_tag[64]   = {0};
+                    if (std::strncmp(line, "vision/post_ln_", 15) == 0 &&
+                        std::sscanf(line, "vision/post_ln_%63s %255s", post_tag, post_file) == 2) {
+                        const std::size_t count =
+                            static_cast<std::size_t>(parameters_.merger_norm.weight.ne[0]);
+                        const std::string path = std::string(root) + "\\" + post_file;
+                        std::FILE* fp          = std::fopen(path.c_str(), "rb");
+                        if (fp == nullptr) { continue; }
+                        std::vector<std::uint16_t> host(count);
+                        const std::size_t got =
+                            std::fread(host.data(), sizeof(std::uint16_t), count, fp);
+                        std::fclose(fp);
+                        if (got != count) { continue; }
+                        if (std::strcmp(post_tag, "weight") == 0) {
+                            for (std::size_t i = 0; i < count; ++i) {
+                                const std::uint32_t bits = static_cast<std::uint32_t>(host[i]) << 16;
+                                float value = 0.0F;
+                                std::memcpy(&value, &bits, sizeof(float));
+                                value += 1.0F;
+                                std::uint32_t out_bits = 0;
+                                std::memcpy(&out_bits, &value, sizeof(float));
+                                host[i] = static_cast<std::uint16_t>(out_bits >> 16);
+                            }
+                        }
+                        void* device = nullptr;
+                        if (cudaMalloc(&device, count * sizeof(std::uint16_t)) != cudaSuccess) {
+                            continue;
+                        }
+                        (void)cudaMemcpy(device, host.data(), count * sizeof(std::uint16_t),
+                                         cudaMemcpyHostToDevice);
+                        if (std::strcmp(post_tag, "weight") == 0) {
+                            g_post_ln_weight = device;
+                        } else {
+                            g_post_ln_bias = device;
+                        }
+                        ++applied;
+                        continue;
+                    }
                     char merger_file[256] = {0};
                     if (std::strncmp(line, "vision/merger/", 14) == 0 &&
                         std::sscanf(line, "vision/merger/%*63s %255s", merger_file) == 1) {
@@ -477,6 +523,46 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                     }
                     if (layer_index >= parameters_.layers.size()) { continue; }
                     auto& block = parameters_.layers[layer_index];
+                    {
+                        // Vision norms are stored as small deltas in the reference: the usable scale is
+                        // one plus the stored weight. Biases are copied verbatim.
+                        const Tensor* scale = nullptr;
+                        const Tensor* shift = nullptr;
+                        if (std::strcmp(suffix, "norm1_weight") == 0) { scale = &block.norm1.weight; }
+                        else if (std::strcmp(suffix, "norm1_bias") == 0) { shift = &block.norm1.bias; }
+                        else if (std::strcmp(suffix, "norm2_weight") == 0) { scale = &block.norm2.weight; }
+                        else if (std::strcmp(suffix, "norm2_bias") == 0) { shift = &block.norm2.bias; }
+                        else if (std::strcmp(suffix, "attention/qkv_bias") == 0) { shift = &block.qkv_bias; }
+                        else if (std::strcmp(suffix, "attention/output_bias") == 0) { shift = &block.output_bias; }
+                        else if (std::strcmp(suffix, "mlp/fc1_bias") == 0) { shift = &block.fc1_bias; }
+                        else if (std::strcmp(suffix, "mlp/fc2_bias") == 0) { shift = &block.fc2_bias; }
+                        const Tensor* scalar = scale != nullptr ? scale : shift;
+                        if (scalar != nullptr) {
+                            const std::size_t count = static_cast<std::size_t>(scalar->ne[0]);
+                            const std::string path = std::string(root) + "\\" + fname;
+                            std::FILE* fp = std::fopen(path.c_str(), "rb");
+                            if (fp == nullptr) { continue; }
+                            std::vector<std::uint16_t> host(count);
+                            const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), count, fp);
+                            std::fclose(fp);
+                            if (got != count) { continue; }
+                            if (scale != nullptr) {
+                                for (std::size_t i = 0; i < count; ++i) {
+                                    const std::uint32_t bits = static_cast<std::uint32_t>(host[i]) << 16;
+                                    float value = 0.0F;
+                                    std::memcpy(&value, &bits, sizeof(float));
+                                    value += 1.0F;
+                                    std::uint32_t out_bits = 0;
+                                    std::memcpy(&out_bits, &value, sizeof(float));
+                                    host[i] = static_cast<std::uint16_t>(out_bits >> 16);
+                                }
+                            }
+                            (void)cudaMemcpy(const_cast<void*>(scalar->data), host.data(),
+                                             count * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                            ++applied;
+                            continue;
+                        }
+                    }
                     const Weight* target = nullptr;
                     if (std::strcmp(suffix, "attention/qkv") == 0) { target = &block.qkv.weight; }
                     else if (std::strcmp(suffix, "attention/output") == 0) { target = &block.output.weight; }
@@ -969,9 +1055,21 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                  wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
             }
         }
-        ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
-                        normalized, stream);
-        Tensor merged = normalized.view({dimension(config_.merger_width()), tokens});
+        if (g_post_ln_weight != nullptr && g_post_ln_bias != nullptr &&
+            std::getenv("NINFER_VISION_POST_LN") != nullptr) {
+            Tensor pw(g_post_ln_weight, DType::BF16,
+                      {static_cast<std::int32_t>(config_.hidden_size)});
+            Tensor pb(g_post_ln_bias, DType::BF16,
+                      {static_cast<std::int32_t>(config_.hidden_size)});
+            ops::layer_norm(x, pw, pb, 1.0e-6F, normalized, stream);
+            ops::layer_norm(normalized, parameters_.merger_norm.weight, parameters_.merger_norm.bias,
+                            1.0e-6F, x, stream);
+        } else {
+            ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
+                            normalized, stream);
+        }
+        Tensor merged = (g_post_ln_weight != nullptr ? x : normalized)
+                           .view({dimension(config_.merger_width()), tokens});
         Tensor hidden = layout.merger_hidden.bind(backing);
         project(merged, parameters_.merger_fc1, hidden, layout.merger_first_scratch);
         ops::add_bias(parameters_.merger_fc1_bias, hidden, stream);
