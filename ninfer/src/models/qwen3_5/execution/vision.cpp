@@ -442,6 +442,26 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                  first_bad / static_cast<std::size_t>(config_.hidden_size), bad == count ? 0.0 : total / static_cast<double>(count - bad));
         std::fflush(stderr);
     };
+    const char* dump_dir = std::getenv("NINFER_VISION_DUMP");
+    auto dump_bf16 = [&](const char* tag, const Tensor& tensor) {
+        if (dump_dir == nullptr) { return; }
+        std::size_t count = 1;
+        for (int axis = 0; axis < 4; ++axis) { count *= static_cast<std::size_t>(tensor.ne[axis] > 0 ? tensor.ne[axis] : 1); }
+        if (count == 0) { return; }
+        (void)cudaStreamSynchronize(stream);
+        std::vector<std::uint16_t> raw(count);
+        (void)cudaMemcpy(raw.data(), tensor.data, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost);
+        std::vector<float> host(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
+            std::memcpy(&host[i], &bits, sizeof(float));
+        }
+        const std::string path = std::string(dump_dir) + "\\" + tag + ".f32";
+        if (FILE* fp = std::fopen(path.c_str(), "wb"); fp != nullptr) {
+            (void)std::fwrite(host.data(), sizeof(float), count, fp);
+            std::fclose(fp);
+        }
+    };
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));
@@ -456,9 +476,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 {
                     Tensor h = layout.attention_norm.bind(backing);
                     ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
+                    if (layer == 0) { dump_bf16("l0_norm1", h); }
                     project(h, block.qkv, qkv, layout.qkv_scratch);
                 }
                 ops::add_bias(block.qkv_bias, qkv, stream);
+                if (layer == 0) { dump_bf16("l0_qkv", qkv); }
                 const std::int32_t plane      = dimension(config_.hidden_size);
                 const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
                 Tensor q(qkv.data, DType::BF16,
@@ -514,7 +536,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             Tensor projected = layout.projected.bind(backing);
             project(attended, block.output, projected, layout.projection_scratch);
             ops::add_bias(block.output_bias, projected, stream);
+            if (layer == 0) { dump_bf16("l0_attn_out", projected); }
             ops::residual_add(projected, x, stream);
+            if (layer == 0) { dump_bf16("l0_x_attn", x); }
             check_nan(x, layer, "attn");
         }
         {
@@ -562,6 +586,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                     }
                 }
                 ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
+                if (layer == 0) { dump_bf16("l0_norm2", h); }
             if (std::getenv("NINFER_VISION_TRACE") != nullptr && true && true) {
                 (void)cudaStreamSynchronize(stream);
                 const int wn = static_cast<int>(block.norm2.weight.ne[0]);
@@ -600,9 +625,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 project(h, block.fc1, up, layout.up_scratch);
             }
             ops::add_bias(block.fc1_bias, up, stream);
+            if (layer == 0) { dump_bf16("l0_up", up); }
             ops::gelu(up, ops::GeluMode::Tanh, stream);
             project(up, block.fc2, down, layout.down_scratch);
             ops::add_bias(block.fc2_bias, down, stream);
+            if (layer == 0) { dump_bf16("l0_down", down); }
             if (std::getenv("NINFER_VISION_TRACE") != nullptr && (layer >= 14)) {
                 (void)cudaStreamSynchronize(stream);
                 const std::size_t count_d = static_cast<std::size_t>(down.ne[0]) * static_cast<std::size_t>(down.ne[1]);
