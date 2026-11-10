@@ -587,6 +587,15 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 }
                 ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
                 if (layer == 0) { dump_bf16("l0_norm2", h); }
+                if (std::getenv("NINFER_VISION_FC1_BIAS_ZERO") != nullptr) {
+                    static std::set<std::size_t> fc1_bias_zeroed;
+                    if (fc1_bias_zeroed.insert(layer).second) {
+                        const std::size_t wn = static_cast<std::size_t>(block.fc1_bias.ne[0]);
+                        std::vector<std::uint16_t> hz(wn, static_cast<std::uint16_t>(0U));
+                        (void)cudaMemcpy(const_cast<void*>(block.fc1_bias.data), hz.data(),
+                                         wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                    }
+                }
             if (std::getenv("NINFER_VISION_TRACE") != nullptr && true && true) {
                 (void)cudaStreamSynchronize(stream);
                 const int wn = static_cast<int>(block.norm2.weight.ne[0]);
