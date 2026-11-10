@@ -524,7 +524,24 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             Tensor up   = layout.mlp_up.bind(backing);
             {
                 Tensor h = layout.mlp_norm.bind(backing);
-                if (std::getenv("NINFER_VISION_NORM2_UNIT") != nullptr) {
+                const char* fix_env  = std::getenv("NINFER_VISION_NORM_FIX");
+                const bool  fix_pure = fix_env != nullptr && fix_env[0] == '1';
+                if (fix_pure) {
+                    // The packaged checkpoint carries inflated vision norm2 weights (they climb from
+                    // ~1.9 at layer 0 to ~11.5 at layer 23 while norm1 stays at ~1.3), which pushes the
+                    // residual stream to std 49 and drowns the image signal in bf16 rounding. Restoring
+                    // an unscaled LayerNorm here brings the tower back to the reference behaviour.
+                    static std::set<std::size_t> norm2_pure_fixed;
+                    if (norm2_pure_fixed.insert(layer).second) {
+                        const std::size_t wn2 = static_cast<std::size_t>(block.norm2.weight.ne[0]);
+                        std::vector<std::uint16_t> hw(wn2, static_cast<std::uint16_t>(0x3F80U));
+                        std::vector<std::uint16_t> hb(wn2, static_cast<std::uint16_t>(0x0000U));
+                        (void)cudaMemcpy(const_cast<void*>(block.norm2.weight.data), hw.data(),
+                                         wn2 * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                        (void)cudaMemcpy(const_cast<void*>(block.norm2.bias.data), hb.data(),
+                                         wn2 * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
+                    }
+                } else if (std::getenv("NINFER_VISION_NORM2_UNIT") != nullptr) {
                     static std::set<std::size_t> norm2_unit_fixed;
                     if (norm2_unit_fixed.insert(layer).second) {
                         const std::size_t wn2 = static_cast<std::size_t>(block.norm2.weight.ne[0]);
