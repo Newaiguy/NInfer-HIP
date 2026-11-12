@@ -457,17 +457,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                             std::fread(host.data(), sizeof(std::uint16_t), count, fp);
                         std::fclose(fp);
                         if (got != count) { continue; }
-                        if (std::strcmp(post_tag, "weight") == 0) {
-                            for (std::size_t i = 0; i < count; ++i) {
-                                const std::uint32_t bits = static_cast<std::uint32_t>(host[i]) << 16;
-                                float value = 0.0F;
-                                std::memcpy(&value, &bits, sizeof(float));
-                                value += 1.0F;
-                                std::uint32_t out_bits = 0;
-                                std::memcpy(&out_bits, &value, sizeof(float));
-                                host[i] = static_cast<std::uint16_t>(out_bits >> 16);
-                            }
-                        }
+                        // The artifact binder uses these scales verbatim and the export carries the same
+                        // numbers, so no delta offset is applied. Adding 1.0 here washed every image out
+                        // to a uniform grey ("silver") because the stored gammas are already final.
                         void* device = nullptr;
                         if (cudaMalloc(&device, count * sizeof(std::uint16_t)) != cudaSuccess) {
                             continue;
@@ -546,17 +538,8 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                             const std::size_t got = std::fread(host.data(), sizeof(std::uint16_t), count, fp);
                             std::fclose(fp);
                             if (got != count) { continue; }
-                            if (scale != nullptr) {
-                                for (std::size_t i = 0; i < count; ++i) {
-                                    const std::uint32_t bits = static_cast<std::uint32_t>(host[i]) << 16;
-                                    float value = 0.0F;
-                                    std::memcpy(&value, &bits, sizeof(float));
-                                    value += 1.0F;
-                                    std::uint32_t out_bits = 0;
-                                    std::memcpy(&out_bits, &value, sizeof(float));
-                                    host[i] = static_cast<std::uint16_t>(out_bits >> 16);
-                                }
-                            }
+                            // Scales are copied verbatim: the export matches what the artifact binder
+                            // hands the kernel, and the "+1 delta" reading turned every image silver.
                             (void)cudaMemcpy(const_cast<void*>(scalar->data), host.data(),
                                              count * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
                             ++applied;
@@ -693,9 +676,8 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             }
         }
         nan_scan(x, "embed");
-        // The artifact records the source table shape [rows,hidden], while Tensor's
-        // contiguous matrix convention is [inner,columns]. The payload is already
-        // row-major, so this is a zero-copy [hidden,rows] view, not a transpose.
+        // Control metadata and the specialized position kernel both use patch-major [P,4]
+        // indexing (patch * 4 + corner); copy it without a [4,P] repack.
         copy_host(control.position_table_indices.data(), pos_indices, stream);
         copy_host(control.position_table_weights.data(), pos_weights, stream);
         if (std::getenv("NINFER_VISION_NAN") != nullptr) {
@@ -793,28 +775,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 Tensor qkv = layout.qkv.bind(backing);
                 {
                     Tensor h = layout.attention_norm.bind(backing);
-                    if (std::getenv("NINFER_VISION_NORM_PLUS_ONE") != nullptr) {
-                        static std::set<std::size_t> plus_one_done;
-                        if (plus_one_done.insert(layer).second) {
-                            for (const Tensor& w : {block.norm1.weight, block.norm2.weight}) {
-                                const std::size_t wn = static_cast<std::size_t>(w.ne[0]);
-                                std::vector<std::uint16_t> hw(wn);
-                                (void)cudaMemcpy(hw.data(), w.data, wn * sizeof(std::uint16_t),
-                                                 cudaMemcpyDeviceToHost);
-                                for (std::size_t i = 0; i < wn; ++i) {
-                                    const std::uint32_t bits = static_cast<std::uint32_t>(hw[i]) << 16;
-                                    float value = 0.0F;
-                                    std::memcpy(&value, &bits, sizeof(float));
-                                    value += 1.0F;
-                                    std::uint32_t out = 0;
-                                    std::memcpy(&out, &value, sizeof(float));
-                                    hw[i] = static_cast<std::uint16_t>(out >> 16);
-                                }
-                                (void)cudaMemcpy(const_cast<void*>(w.data), hw.data(),
-                                                 wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
-                            }
-                        }
-                    }
+                    // No delta offset on the norm scales: the artifacts and the mmproj export both store
+                    // the final gamma. The old NINFER_VISION_NORM_PLUS_ONE experiment added 1.0 here and
+                    // greyed every image out, so it was removed rather than left as a trap.
                     ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
                     if (layer == 0) { dump_bf16("l0_norm1", h); }
                     project(h, block.qkv, qkv, layout.qkv_scratch);
@@ -1055,8 +1018,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                  wn * sizeof(std::uint16_t), cudaMemcpyHostToDevice);
             }
         }
-        if (g_post_ln_weight != nullptr && g_post_ln_bias != nullptr &&
-            std::getenv("NINFER_VISION_POST_LN") != nullptr) {
+        const bool use_post_ln = g_post_ln_weight != nullptr && g_post_ln_bias != nullptr &&
+                                 std::getenv("NINFER_VISION_POST_LN") != nullptr;
+        if (use_post_ln) {
             Tensor pw(g_post_ln_weight, DType::BF16,
                       {static_cast<std::int32_t>(config_.hidden_size)});
             Tensor pb(g_post_ln_bias, DType::BF16,
@@ -1068,7 +1032,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
                             normalized, stream);
         }
-        Tensor merged = (g_post_ln_weight != nullptr ? x : normalized)
+        Tensor merged = (use_post_ln ? x : normalized)
                            .view({dimension(config_.merger_width()), tokens});
         Tensor hidden = layout.merger_hidden.bind(backing);
         project(merged, parameters_.merger_fc1, hidden, layout.merger_first_scratch);
@@ -1077,11 +1041,13 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
         ops::add_bias(parameters_.merger_fc2_bias, output, stream);
         dump_bf16("merged_out", output);
-    // The tower output is roughly two hundred times wider than a text embedding, so splicing it at
-    // full amplitude drowns the prompt and the model falls back to its text prior alone. 0.1 keeps
-    // the features readable while landing close enough to the embedding range to be attributed.
-    if (const char* scale_env = std::getenv("NINFER_VISION_SCALE"); true) {
-        const float factor     = scale_env != nullptr ? std::strtof(scale_env, nullptr) : 0.1F;
+    // The merger is trained to emit its features in the text model's own embedding space, so the
+    // tokens are spliced at full amplitude.  The former 0.1 default was a workaround that kept the
+    // colours readable but left the content too weak for the model to localise: each single-square
+    // query collapsed onto the same text prior regardless of where the square actually was.
+    // NINFER_VISION_SCALE remains available for experiments only.
+    if (const char* scale_env = std::getenv("NINFER_VISION_SCALE"); scale_env != nullptr) {
+        const float factor = std::strtof(scale_env, nullptr);
         if (factor > 0.0F && factor != 1.0F) { ops::scale_bf16(output, factor, stream); }
     }
     }

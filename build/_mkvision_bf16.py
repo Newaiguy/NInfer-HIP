@@ -34,6 +34,23 @@ def main():
             fp.write(bits.tobytes())
         files.append((name, fname, int(arr.size)))
 
+    # The processor emits two temporal frames for a still image (identical
+    # patches), and the upstream weights carry one patch matrix per frame:
+    # `v.patch_embd.weight` (t0) and `v.patch_embd.weight.1` (t1). Verified by
+    # dump regression on a full-rank noise image: the artifact path computes
+    # P @ H.T + bias with H = [c0t0, c0t1, c1t0, c1t1, c2t0, c2t1]
+    # (corr 0.999947), so per-channel interleaving of the two frames is the real
+    # contract. The engine's patch loader applies one extra transpose, so emit
+    # the layout whose transposed reshape reproduces H exactly.
+    p0 = get("v.patch_embd.weight").reshape(1152, 3 * 16 * 16)
+    p1 = get("v.patch_embd.weight.1").reshape(1152, 3 * 16 * 16)
+    patch_effect = np.concatenate(
+        [m for c in range(3)
+         for m in (p0[:, c * 256:(c + 1) * 256], p1[:, c * 256:(c + 1) * 256])],
+        axis=1,
+    )
+    write("vision/patch_embedding", patch_effect.reshape(1536, 1152).T)
+
     for i in range(depth):
         p = "vision/layers/%d/" % i
         qkv = get("v.blk.%d.attn_qkv.weight" % i)          # [1152, 3456] flat, out-major

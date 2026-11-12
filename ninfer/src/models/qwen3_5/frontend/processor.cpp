@@ -740,8 +740,11 @@ void assign_positions(ProcessedInput& output,
         if (std::getenv("NINFER_BUILD_MARKER") != nullptr) { std::fprintf(stderr, "[vision-build] marker v1\n"); }
         const std::int32_t hw_base = pos_zero ? 0 : current;
         // Tokens are merged cells in raster order; the axis ids therefore advance by one per cell.
+        // The reference (third_party/upstream-ninfer .../frontend/processor.cpp assign_positions)
+        // writes height to axis 1 and width to axis 2, with width advancing fastest. Keep that as
+        // the default; NINFER_VISION_HW_SWAP=1 exists only for A/B diagnosis.
         const char* swap_env = std::getenv("NINFER_VISION_HW_SWAP");
-        const bool swap_hw   = swap_env == nullptr || swap_env[0] != '0';
+        const bool swap_hw   = swap_env != nullptr && swap_env[0] != '0';
         std::size_t index    = run.tokens.begin;
         for (int y = 0; y < gh; ++y) {
             for (int x = 0; x < gw; ++x, ++index) {

@@ -49,6 +49,8 @@ def main():
                 continue
             payload = json.load(open(os.path.join(ROOT, "build", "_req_%s.json" % name), encoding="utf-8"))
             payload["max_tokens"] = 60
+            payload["temperature"] = 0.0
+            payload["seed"] = 42
             payload.pop("stream", None)
             req = urllib.request.Request(
                 "http://127.0.0.1:%d/v1/chat/completions" % PORT,
@@ -57,7 +59,7 @@ def main():
             )
             with urllib.request.urlopen(req, timeout=600) as r:
                 answer = json.loads(r.read().decode())["choices"][0]["message"]["content"]
-            print("%-10s -> %s" % (name, answer.replace("\n", " | ")[:110]), flush=True)
+            print("%-10s -> %s" % (name, answer.replace("\n", " | ")), flush=True)
         finally:
             proc.terminate()
             try:

@@ -44,7 +44,7 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
 void packed_attention_oracle(const std::vector<float>& q, const std::vector<float>& k,
                              const std::vector<float>& v, const std::vector<int>& cu_seqlens,
                              std::vector<double>& out) {
-    constexpr double scale = 1.0 / std::sqrt(72.0);
+    const double scale = 1.0 / std::sqrt(72.0);
     out.assign(q.size(), 0.0);
 
     for (std::size_t segment = 0; segment + 1 < cu_seqlens.size(); ++segment) {
@@ -258,6 +258,10 @@ int run_softmax_attention_plain_and_packed_tests() {
         std::cerr << "packed_softmax_attention accepted an envelope without a legal segment pair\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
+    // A one-token segment is an exact identity attention (Q/K cannot affect the result).
+    // Keep interleaved QKV here because this is the production vision-tower storage layout.
+    failures += run_case({0, 1, 2, 3, 4}, 303u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments);
     failures += run_case({0, 4}, 11u, StorageProfile::Contiguous, PublicEntry::Plain);
     failures += run_case({0, 4}, 1u, StorageProfile::Contiguous, PublicEntry::CuSeqlensArena);
     failures += run_case({0, 4, 11}, 7u, StorageProfile::InterleavedQkv,

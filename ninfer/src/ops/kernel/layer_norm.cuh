@@ -131,7 +131,7 @@ __launch_bounds__(Block) __global__
         g_ln_stat[0] = m2 / static_cast<float>(d);
         g_ln_stat[1] = mean;
         g_ln_stat[2] = __bfloat162float(x[base].x);
-        g_ln_stat[3] = static_cast<float>(__shfl_sync(mask, local.count, 0));
+        g_ln_stat[3] = static_cast<float>(local.count);
     }
     for (int pair = lane; pair < pairs; pair += 32) {
         const float2 values = __bfloat1622float2(x[base + pair]);
