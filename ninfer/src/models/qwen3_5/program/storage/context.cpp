@@ -1952,8 +1952,14 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
                 const std::uint32_t width = std::min(block, left);
                 if (width == 0U) { break; }
                 // Centre the block on the peak: a peak that lands a few pages past the needle would
-                // otherwise start the block at the needle and run away from it.
-                const std::uint32_t back  = block / 2U;
+                // otherwise start the block at the needle and run away from it. NINFER_KV_RECALL_BACKOFF
+                // overrides the centring offset, as it did in r9.
+                const char* backoff_env = std::getenv("NINFER_KV_RECALL_BACKOFF");
+                const std::uint32_t backoff =
+                    backoff_env != nullptr
+                        ? static_cast<std::uint32_t>(std::strtoul(backoff_env, nullptr, 10))
+                        : 0U;
+                const std::uint32_t back = backoff != 0U ? backoff : block / 2U;
                 const std::uint32_t begin = page > back ? page - back : 0U;
                 const std::vector<KVArchive::RecallPage> run =
                     archive->recall_pages(begin * kPagedKVPageSize, width);
