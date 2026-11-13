@@ -1916,26 +1916,41 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
         // The ranker peaks near the document that holds the answer rather than exactly on it, so
         // each hit expands forward into its neighbours before the next hit is considered.
         if (!ranked.empty()) {
+            // Two recall strategies. The single centred block is the default and the only one the
+            // documentation describes:
+            //   SingleBlock  take the best scoring page and pull the whole contiguous run of `slots`
+            //                pages centred on it. The ranker peaks a few pages before the document
+            //                that holds the answer (measured on the 98K needle corpus: peak page 760
+            //                for an answer at 768), so the centred full-width run is what absorbs
+            //                that bias.
+            //   MultiPeak    opt-in through NINFER_KV_RECALL_DIV>1: spread the budget over several
+            //                peaks with narrower runs, then spend the remainder page by page
+            //                (NINFER_KV_RECALL_FILL). Only pays off when several unrelated documents
+            //                matter. On the single-document corpus it truncated the answer document:
+            //                pages 732..787 returned the wrong tokens, 704..815 reproduces the
+            //                reference, which is why it is not the default any more.
             const char* div_env = std::getenv("NINFER_KV_RECALL_DIV");
             const std::uint32_t divisor =
                 div_env != nullptr ? std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(
                                                                          std::strtoul(div_env, nullptr, 10)))
-                                   : (archived < 8U * static_cast<std::uint32_t>(slots) ? 4U : 2U);
+                                   : 1U;
+            const bool multi_peak = divisor > 1U;
+            const std::uint32_t budget = static_cast<std::uint32_t>(slots);
             const std::uint32_t block =
-                std::max<std::uint32_t>(16U, static_cast<std::uint32_t>(slots) / divisor);
-            std::vector<std::uint32_t> centres;
+                multi_peak ? std::max<std::uint32_t>(16U, budget / divisor) : budget;
+            // A single block needs one peak only: the centred run already spends the whole budget.
+            const std::size_t peaks = multi_peak ? rescored.size() : 1U;
             std::vector<std::uint32_t> taken;
-            for (const auto& candidate : rescored) {
-                if (sources.size() >= slots) { break; }
-                const std::uint32_t page = candidate.absolute_page;
+            for (std::size_t rank = 0; rank < peaks && sources.size() < slots; ++rank) {
+                const std::uint32_t page = rescored[rank].absolute_page;
                 bool already = false;
                 for (const std::uint32_t done : taken) {
                     if (done == page) { already = true; break; }
                 }
                 if (already) { continue; }
-                const std::uint32_t left = static_cast<std::uint32_t>(slots) -
-                                           static_cast<std::uint32_t>(sources.size());
-                const std::uint32_t width = std::max<std::uint32_t>(16U, std::min(block, left));
+                const std::uint32_t left = budget - static_cast<std::uint32_t>(sources.size());
+                const std::uint32_t width = std::min(block, left);
+                if (width == 0U) { break; }
                 // Centre the block on the peak: a peak that lands a few pages past the needle would
                 // otherwise start the block at the needle and run away from it.
                 const std::uint32_t back  = block / 2U;
@@ -1943,16 +1958,15 @@ void ProgramImpl::recall_into_tail(SequenceState& sequence) {
                 const std::vector<KVArchive::RecallPage> run =
                     archive->recall_pages(begin * kPagedKVPageSize, width);
                 if (run.empty()) { continue; }
-                centres.push_back(page);
                 sources.insert(sources.end(), run.begin(), run.end());
                 for (std::uint32_t offset = 0; offset < run.size(); ++offset) {
                     taken.push_back(begin + offset);
                 }
             }
-            // A small window leaves budget after the wide peaks; spend it on the next ranked pages so a
-            // second peak sitting outside every block still gets pulled in.
+            // Only multi-peak leaves budget behind; spend it on the next ranked pages so a second
+            // peak sitting outside every block still gets pulled in.
             const char* fill_env = std::getenv("NINFER_KV_RECALL_FILL");
-            const bool fill_extra = fill_env == nullptr || fill_env[0] != '0';
+            const bool fill_extra = multi_peak && (fill_env == nullptr || fill_env[0] != '0');
             for (const auto& candidate : rescored) {
                 if (!fill_extra || sources.size() >= slots) { break; }
                 const std::uint32_t page = candidate.absolute_page;

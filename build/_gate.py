@@ -6,7 +6,7 @@ Runs a fixed set of arms against a known-good baseline and fails (exit 1) on:
   * a wrong answer token sequence (needle arms)
 
 Usage:
-  python build/_gate.py                 # check build/infer_mini_nordc.exe
+  python build/_gate.py                 # check build/infer_mini.exe
   python build/_gate.py --update        # re-record the baseline from this build
   python build/_gate.py --exe build/H10.exe --arms 8k,mtp
 """
@@ -44,7 +44,7 @@ def run(exe, arm):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--exe', default=os.path.join(ROOT, 'build', 'infer_mini_nordc.exe'))
+    ap.add_argument('--exe', default=os.path.join(ROOT, 'build', 'infer_mini.exe'))
     ap.add_argument('--arms', default='8k,96k,mtp')
     ap.add_argument('--update', action='store_true')
     args = ap.parse_args()
