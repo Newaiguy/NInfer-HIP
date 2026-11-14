@@ -799,6 +799,19 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             options.speculative.draft_tokens > kMaximumMtpDraftTokens) {
             throw std::invalid_argument("MTP draft window must be in [1,15]");
         }
+        // Draft depths 5 and 6 fault once max_context passes 65536 (host access violation inside the
+        // verify path, reproducible with replay, retrieval and CUDA graphs all disabled). Refuse the
+        // combination instead of dying with 0xC0000005; NINFER_MTP_ALLOW_UNSTABLE=1 opts back in for
+        // whoever is debugging the verify-path fix.
+        if (options.max_context > 65536U &&
+            (options.speculative.draft_tokens == 5U || options.speculative.draft_tokens == 6U)) {
+            const char* allow = std::getenv("NINFER_MTP_ALLOW_UNSTABLE");
+            if (allow == nullptr || allow[0] == '0') {
+                throw std::invalid_argument(
+                    "MTP draft window 5/6 is not safe above 65536 context tokens; use 4 (verified) or "
+                    "set NINFER_MTP_ALLOW_UNSTABLE=1 when debugging the verify path");
+            }
+        }
         break;
     case SpeculativeBackend::DFlash:
     case SpeculativeBackend::DFlash2:
