@@ -454,6 +454,10 @@ runtime::BatchedGeneratedRound
 ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                               std::span<const runtime::RoundBudget> budgets,
                               runtime::ExecutionTiming* failed_timing) {
+    if (std::getenv("NINFER_MTP_TRACE") != nullptr) {
+        std::fprintf(stderr, "[mtp-round] entry lanes=%zu", lanes.size());
+        std::fflush(stderr);
+    }
     nvtx::ScopedRange round_range(nvtx::Name::DecodeMtpRound, nvtx::Category::Mtp,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
