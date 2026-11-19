@@ -348,6 +348,24 @@ int main(int argc, char** argv) {
             options.kv_capacity         = KvCapacityPolicy::explicit_capacity(context);
         } else if (argument == "--kv") {
             const std::string mode = next();
+            // The engine never reads NINFER_KV: the KV storage format has to be applied to the
+            // engine options here, otherwise the API path silently runs the default bf16 cache
+            // no matter what --kv says.
+            if (mode == "bf16") {
+                options.kv_cache = KvCacheStorage::BFloat16;
+            } else if (mode == "int8") {
+                options.kv_cache = KvCacheStorage::Int8Group64;
+            } else if (mode == "fp8") {
+                options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
+            } else if (mode == "nvfp4") {
+                options.kv_cache = KvCacheStorage::Nvfp4Group16;
+            } else if (mode == "k8v4") {
+                options.kv_cache = KvCacheStorage::Fp8KeyNvfp4Value;
+            } else if (mode == "rk4v4-e8" || mode == "rk4v4") {
+                options.kv_cache = KvCacheStorage::RotatedInt4KeyInt4ValueE8;
+            } else {
+                throw std::invalid_argument("invalid --kv value: " + mode);
+            }
             _putenv_s("NINFER_KV", mode.c_str());
         } else if (argument == "--resident-tokens") {
             _putenv_s("NINFER_RESIDENT_TOKENS", next().c_str());
