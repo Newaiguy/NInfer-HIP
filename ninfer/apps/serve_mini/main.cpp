@@ -384,17 +384,28 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[serve] loading %s\n", options.artifact_path.c_str());
     options.enable_vision = true;
+    // Pristine copy for the text-only retry; options itself is moved into the first attempt.
+    EngineOptions text_only = options;
+    text_only.enable_vision = false;
     std::unique_ptr<Engine> engine;
     try {
         engine = std::make_unique<Engine>(std::move(options));
     } catch (const std::exception& error) {
-        // Not every artifact ships a vision tower; fall back to text-only instead of refusing to run.
-        std::fprintf(stderr, "[serve] vision unavailable (%s); retrying text-only\n", error.what());
-        EngineOptions text_only;
-        text_only.artifact_path = argv[1];
-        text_only.enable_vision = false;
-        engine                  = std::make_unique<Engine>(std::move(text_only));
-        g_vision_available      = false;
+        // Text-only retry keeps every context option: a default-constructed fallback used to
+        // silently drop --ctx/--resident-tokens and leave the server at 2048 tokens.
+        std::fprintf(stderr,
+                     "[serve] vision unavailable (%s); retrying text-only with the same context\n",
+                     error.what());
+        try {
+            engine             = std::make_unique<Engine>(std::move(text_only));
+            g_vision_available = false;
+        } catch (const std::exception& fatal) {
+            std::fprintf(stderr, "[serve] fatal: %s\n", fatal.what());
+            std::fprintf(stderr,
+                         "[serve] hint: raise the KV window instead of the resident set -- add"
+                         " --resident-tokens (e.g. 16384) and --archive-mib\n");
+            return 1;
+        }
     }
     std::fprintf(stderr, "[serve] engine ready (vision=%s)\n", g_vision_available ? "on" : "off");
 
