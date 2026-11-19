@@ -9,6 +9,10 @@ SRC = r"D:\ninfer-hip-migrate\ninfer\src"
 
 src_rel = sys.argv[1]
 is_cu = src_rel.endswith(".cu")
+# NINFER_HIP_CPP=1 compiles a .cpp through hipcc. Needed for TUs that call the gguf bridge:
+# the bridge is a .cu TU, so its signatures carry __hip_bfloat16, while cl.exe would emit the
+# host shim's __shim_nv_bf16 and every call would fail to link as an undefined symbol.
+force_hip = (not is_cu) and os.environ.get("NINFER_HIP_CPP") == "1"
 ext = ".o" if is_cu else ".obj"
 obj_name = os.path.relpath(os.path.join(SRC, src_rel), SRC).replace("\\", "_") + ext
 obj = os.path.join(OUT, obj_name)
@@ -23,7 +27,7 @@ for line in r.stdout.splitlines():
         k, v = line.split("=", 1)
         env[k.upper()] = v
 
-if is_cu:
+if is_cu or force_hip:
     cmd = [os.path.join(ROCM_BIN, "hipcc.exe"), "--offload-arch=gfx1201", "-mno-wavefrontsize64",
            "-std=c++20", "-O2",
            r"-ID:\ninfer-hip-migrate\shim", "-I" + SRC, r"-ID:\ninfer-hip-migrate\ninfer\include",
@@ -34,7 +38,7 @@ if is_cu:
            r"-ID:\ninfer-hip-migrate\ninfer\third_party\llama-jinja",
            r"-ID:\ninfer-hip-migrate\ninfer\third_party\spdlog\include",
            "-D__HIP_PLATFORM_AMD__", "-D__CUDACC__", "-DGGML_USE_HIP", "-DRDNA4", "-DNINFER_HW_WMMMA", "-DNINFER_K_TILE", "-DNINFER_ACCEPT_FORCE_SINGLE", "-c",
-           os.path.join(SRC, src_rel), "-o", obj]
+           ] + (["-x", "hip"] if force_hip else []) + [os.path.join(SRC, src_rel), "-o", obj]
     extra = os.environ.get("NINFER_EXTRA_DEFS")
     if extra:
         for d in extra.split():

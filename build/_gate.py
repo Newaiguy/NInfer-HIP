@@ -17,15 +17,15 @@ MODEL = r'E:\ninfer-models\Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer'
 BASE = os.path.join(ROOT, 'build', '_gate_baseline.json')
 
 ARMS = {
-  '8k':  dict(tasks='tasks_cp8km.txt',   ctx=16384,  max_new=12, extra=[], expect='22 37 18 42 24 48'),
+  '8k':  dict(tasks='tasks_cp8km.txt',   ctx=16384,  max_new=12, extra=["--no-think", ], expect='22 37 18 42 24 48'),
   # ctx 100000 (not 131072/110000): the prompt is 98,155 tokens, and the page pool has to fit in
   # what is left after the 11.76 GB of weights (3.81 GB). At 110,000 tokens the pool asks for
   # 1.97 GB, leaves only 1.23 GB of startup headroom, and the engine *silently* drops to a half
   # speed path (prefill 350 / decode 11.8 instead of 424 / 24.8) with no error line anywhere.
   # Same task, same answer tokens; the pool just has to fit.
-  '96k': dict(tasks='tasks_fw96k.txt',   ctx=100000, max_new=8,  extra=[], expect=None),
-  '128k': dict(tasks='tasks_true128k.txt', ctx=131072, max_new=6, extra=[], expect=None),
-  'mtp': dict(tasks='tasks_t3kL.txt',    ctx=8192,   max_new=63, extra=['--spec','mtp','--draft-tokens','5'], expect=None),
+  '96k': dict(tasks='tasks_fw96k.txt',   ctx=100000, max_new=8,  extra=["--no-think", ], expect=None),
+  '128k': dict(tasks='tasks_true128k.txt', ctx=131072, max_new=6, extra=["--no-think", ], expect=None),
+  'mtp': dict(tasks='tasks_t3kL.txt',    ctx=8192,   max_new=63, extra=["--no-think", '--spec','mtp','--draft-tokens','5'], expect=None),
 }
 TOL = 0.03   # 3% regression is a fail; run-to-run noise on this box is <1%
 # The mtp arm is inherently noisier: acceptance depth changes how many tokens a verify step

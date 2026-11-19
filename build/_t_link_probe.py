@@ -1,7 +1,7 @@
 import os, subprocess, sys, time
 SRC=r"D:\ninfer-hip-migrate\ninfer\src"; INC=r"D:\ninfer-hip-migrate\ninfer\include"
 SHIM=r"D:\ninfer-hip-migrate\shim"; OUT=r"D:\ninfer-hip-migrate\build_nordc"
-JINJA=r"D:\ninfer-hip-migrate\infer\third_party\llama-jinja"
+JINJA=r"D:\ninfer-hip-migrate\ninfer\third_party\llama-jinja"
 sys.path.insert(0, r"D:\ninfer-hip-migrate\probe_rebuilt")
 import link_exe as le
 flags = ["--offload-arch=gfx1201","-mno-wavefrontsize64","-std=c++20","-O2",

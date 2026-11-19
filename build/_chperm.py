@@ -1,5 +1,5 @@
 ﻿import io
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\frontend\processor.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\frontend\processor.cpp"
 s=io.open(p,encoding="utf-8").read()
 a="    const auto& lut            = normalization_lut();\n"
 assert s.count(a)==1

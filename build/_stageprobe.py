@@ -1,5 +1,5 @@
 ﻿import io
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\execution\vision.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\execution\vision.cpp"
 s=io.open(p,encoding="utf-8").read()
 anchor="    Tensor position_ids = layout.position_ids.bind(backing);\n"
 assert s.count(anchor)==1

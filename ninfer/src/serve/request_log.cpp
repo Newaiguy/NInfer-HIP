@@ -56,7 +56,11 @@ std::string cuda_version_string(int version) {
     return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+std::string cuda_uuid_string(const hipUUID& uuid) {
+#else
 std::string cuda_uuid_string(const cudaUUID_t& uuid) {
+#endif
     std::ostringstream out;
     out << "GPU-" << std::hex << std::setfill('0');
     for (int i = 0; i < 16; ++i) {
@@ -784,6 +788,18 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
 ServerLogEnvironment query_server_log_environment(int device) {
     ServerLogEnvironment environment;
     environment.device               = device;
+#if defined(__HIP_PLATFORM_AMD__)
+    environment.cuda_compile_version = cuda_version_string(HIP_VERSION);
+
+    int runtime_version = 0;
+    if (hipRuntimeGetVersion(&runtime_version) == hipSuccess) {
+        environment.cuda_runtime_version = cuda_version_string(runtime_version);
+    }
+    int driver_version = 0;
+    if (hipDriverGetVersion(&driver_version) == hipSuccess) {
+        environment.cuda_driver_version = cuda_version_string(driver_version);
+    }
+#else
     environment.cuda_compile_version = cuda_version_string(CUDART_VERSION);
 
     int runtime_version = 0;
@@ -794,6 +810,7 @@ ServerLogEnvironment query_server_log_environment(int device) {
     if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
         environment.cuda_driver_version = cuda_version_string(driver_version);
     }
+#endif
     cudaDeviceProp properties{};
     if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
         environment.gpu_name                  = properties.name;

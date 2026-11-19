@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -184,13 +185,33 @@ private:
     std::string model_;
 };
 
+ReasoningEffort parse_effort_name(const std::string& name) {
+    if (name == "none" || name == "off") return ReasoningEffort::None;
+    if (name == "low" || name == "minimal") return ReasoningEffort::Low;
+    if (name == "medium" || name == "mid") return ReasoningEffort::Medium;
+    if (name == "xhigh" || name == "high" || name == "max") return ReasoningEffort::XHigh;
+    throw std::invalid_argument("unsupported reasoning_effort: " + name +
+                                " (this artifact accepts low|medium|xhigh, or none)");
+}
+
+void apply_thinking(PromptOptions& options, bool think,
+                    const std::optional<ReasoningEffort>& effort) {
+    if (effort.has_value()) {
+        options.reasoning_effort = *effort;
+        options.enable_thinking  = (*effort != ReasoningEffort::None);
+    } else {
+        options.enable_thinking = think;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <artifact> [--ctx N] [--kv rk4v4-e8] [--port 8080] [--host 127.0.0.1]\n"
-                     "       [--kv-retrieval 1] [--resident-tokens N] [--archive-mib N] [--api-key KEY]\n",
+                     "       [--kv-retrieval 1] [--resident-tokens N] [--archive-mib N] [--api-key KEY]\n"
+                     "       [--think|--no-think] [--effort none|low|medium|xhigh]\n",
                      argv[0]);
         return 2;
     }
@@ -202,6 +223,8 @@ int main(int argc, char** argv) {
     int port           = 8080;
     std::string api_key;
     std::string model_name = "ninfer-qwen3";
+    bool default_think            = true;
+    std::optional<ReasoningEffort> default_effort = ReasoningEffort::Medium;  // default tier: medium
 
     for (int index = 2; index < argc; ++index) {
         const std::string argument = argv[index];
@@ -237,6 +260,10 @@ int main(int argc, char** argv) {
             host = next();
         } else if (argument == "--api-key") {
             api_key = next();
+        } else if (argument == "--think") { default_think = true; default_effort.reset();
+        } else if (argument == "--no-think") { default_think = false; default_effort.reset();
+        } else if (argument == "--effort") { default_effort = parse_effort_name(next());
+                                           default_think = (*default_effort != ReasoningEffort::None);
         } else if (argument == "--model-name") {
             model_name = next();
         } else {
@@ -321,8 +348,36 @@ int main(int argc, char** argv) {
         }
 
         PromptInput input;
-        bool think = body.value("enable_thinking", false);
-        input.options.enable_thinking = think;
+        bool think = body.value("enable_thinking", default_think);
+        std::optional<ReasoningEffort> effort = default_effort;
+        std::string effort_text;
+        if (body.contains("reasoning_effort") && !body.at("reasoning_effort").is_null()) {
+            if (!body.at("reasoning_effort").is_string()) {
+                response.status = 400;
+                response.set_content(error_body("reasoning_effort must be a string",
+                                                "invalid_request_error"),
+                                     "application/json");
+                return;
+            }
+            effort_text = body.at("reasoning_effort").get<std::string>();
+        } else if (body.contains("chat_template_kwargs") &&
+                   body.at("chat_template_kwargs").is_object() &&
+                   body.at("chat_template_kwargs").contains("reasoning_effort") &&
+                   body.at("chat_template_kwargs").at("reasoning_effort").is_string()) {
+            effort_text = body.at("chat_template_kwargs").at("reasoning_effort").get<std::string>();
+        }
+        if (!effort_text.empty()) {
+            try {
+                effort = parse_effort_name(effort_text);
+                think  = (*effort != ReasoningEffort::None);
+            } catch (const std::exception& error) {
+                response.status = 400;
+                response.set_content(error_body(error.what(), "invalid_request_error"),
+                                     "application/json");
+                return;
+            }
+        }
+        apply_thinking(input.options, think, effort);
 
         const auto messages = body.value("messages", json::array());
         for (const auto& message : messages) {
@@ -374,9 +429,23 @@ int main(int argc, char** argv) {
         ninfer::RequestOptions req_opts;
         const std::uint32_t max_tokens =
             body.contains("max_tokens") ? body.value("max_tokens", 0U) : body.value("max_completion_tokens", 0U);
-        req_opts.execution.requested_output_tokens = max_tokens;
+        // 0 (or a missing field) means "no explicit limit" from the caller: give the turn the same
+        // working budget the CLI uses instead of asking the engine for zero tokens.
+        req_opts.execution.requested_output_tokens = max_tokens != 0U ? max_tokens : 8192U;
     req_opts.execution.allow_prefix_reuse = false;
-        if (body.contains("temperature") && !body.at("temperature").is_null()) {
+        // Greedy by default (fastest on this artifact); request fields override.
+  req_opts.execution.sampling.presence_penalty   = 0.0F;
+  req_opts.execution.sampling.frequency_penalty  = 0.0F;
+  if (body.contains("top_k") && !body.at("top_k").is_null()) {
+    req_opts.execution.sampling.top_k = body.value("top_k", 20);
+  }
+  if (body.contains("presence_penalty") && !body.at("presence_penalty").is_null()) {
+    req_opts.execution.sampling.presence_penalty = body.value("presence_penalty", 0.0F);
+  }
+  if (body.contains("frequency_penalty") && !body.at("frequency_penalty").is_null()) {
+    req_opts.execution.sampling.frequency_penalty = body.value("frequency_penalty", 0.0F);
+  }
+  if (body.contains("temperature") && !body.at("temperature").is_null()) {
             req_opts.execution.sampling.temperature = body.value("temperature", 0.0F);
         }
         if (body.contains("top_p") && !body.at("top_p").is_null()) {

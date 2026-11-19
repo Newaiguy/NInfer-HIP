@@ -1,5 +1,5 @@
 ﻿import io
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\execution\vision.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\execution\vision.cpp"
 s=io.open(p,encoding="utf-8").read()
 old='        std::size_t bad = 0; double total = 0.0;\n        for (std::size_t i = 0; i < count; ++i) {\n            std::uint32_t w = static_cast<std::uint32_t>(host[i]) << 16; float f = 0.0F;\n            std::memcpy(&f, &w, sizeof(float));\n            if (!std::isfinite(f)) { ++bad; } else { total += static_cast<double>(f); }\n        }\n'
 assert s.count(old)==1, s.count(old)

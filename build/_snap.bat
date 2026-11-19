@@ -5,9 +5,9 @@ set R2=D:\ninfer-hip-migrate\releases\ninfer-hip-0.1.0-pre-r2
 if exist "%R2%" rmdir /s /q "%R2%"
 robocopy "%R1%" "%R2%" /E /NFL /NDL /NJH /NJS /NP > nul
 echo BASE_DONE
-robocopy D:\ninfer-hip-migrate\infer\src "%R2%\src\infer\src" /MIR /NFL /NDL /NJH /NJS /NP > nul
-robocopy D:\ninfer-hip-migrate\infer\include "%R2%\src\infer\include" /MIR /NFL /NDL /NJH /NJS /NP > nul
-robocopy D:\ninfer-hip-migrate\infer\third_party "%R2%\src\infer\third_party" /MIR /NFL /NDL /NJH /NJS /NP > nul
+robocopy D:\ninfer-hip-migrate\ninfer\src "%R2%\src\infer\src" /MIR /NFL /NDL /NJH /NJS /NP > nul
+robocopy D:\ninfer-hip-migrate\ninfer\include "%R2%\src\infer\include" /MIR /NFL /NDL /NJH /NJS /NP > nul
+robocopy D:\ninfer-hip-migrate\ninfer\third_party "%R2%\src\infer\third_party" /MIR /NFL /NDL /NJH /NJS /NP > nul
 robocopy D:\ninfer-hip-migrate\shim "%R2%\src\shim" /MIR /NFL /NDL /NJH /NJS /NP > nul
 echo SRC_DONE
 copy /y D:\ninfer-hip-migrate\build\infer_mini_nordc.exe "%R2%\bin\ninfer_mini_nordc.exe" > nul

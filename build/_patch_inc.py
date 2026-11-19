@@ -1,5 +1,5 @@
 ﻿import io,re
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\execution\vision.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\execution\vision.cpp"
 s=io.open(p,encoding="utf-8").read()
 if "#include <set>" not in s:
     m=re.search(r"#include <[^>]+>\n", s)

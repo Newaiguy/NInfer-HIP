@@ -1,5 +1,5 @@
 ﻿import io
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\frontend\processor.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\frontend\processor.cpp"
 s=io.open(p,encoding="utf-8").read()
 old="""        std::size_t index = run.tokens.begin;
         for (int y = 0; y < gh; ++y) {

@@ -14,12 +14,38 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace {
 
 using namespace ninfer;
+
+std::optional<ReasoningEffort> g_effort;  // empty = template default (xhigh)
+
+// This artifact's chat template accepts exactly three levels ("xhigh" is the template
+// default); anything else raises inside Jinja, so the CLI maps loose names onto that set.
+ReasoningEffort parse_effort(const std::string& name) {
+    if (name == "none" || name == "off") return ReasoningEffort::None;
+    if (name == "low" || name == "minimal") return ReasoningEffort::Low;
+    if (name == "medium" || name == "mid") return ReasoningEffort::Medium;
+    if (name == "xhigh" || name == "high" || name == "max") return ReasoningEffort::XHigh;
+    throw std::invalid_argument("unknown effort level: " + name +
+                                " (template supports low|medium|xhigh, plus none to disable)");
+}
+
+// The chat template rejects a conflicting enable_thinking/reasoning_effort pair, so one
+// helper owns both: an explicit effort wins, otherwise the on/off flag is used.
+void apply_thinking(PromptOptions& options, bool think) {
+    if (g_effort.has_value()) {
+        options.reasoning_effort = *g_effort;
+        options.enable_thinking  = (*g_effort != ReasoningEffort::None);
+    } else {
+        options.enable_thinking = think;
+    }
+}
+
 
 class Sink final : public OutputSink {
 public:
@@ -234,7 +260,7 @@ void run_one(Engine& engine, const Task& task, const RequestOptions& request, bo
     msg.role    = ChatRole::User;
     msg.parts.push_back(MessagePart{MessagePartKind::Text, task.prompt, {}});
     input.messages.push_back(std::move(msg));
-    input.options.enable_thinking = think;
+    apply_thinking(input.options, think);
 
     vram("before-gen");
     bw("before-gen");
@@ -281,9 +307,13 @@ int run_chat(Engine& engine, const RequestOptions& request, bool think,
     auto banner = [&]() {
         std::cout << (color ? "\x1b[1m" : "") << "NInfer-HIP chat" << (color ? "\x1b[0m" : "")
                   << "  ctx=" << ctx_capacity << "  thinking=" << (think ? "on" : "off");
-        if (think && think_budget > 0) { std::cout << "  think-budget=" << think_budget; }
+        if (g_effort.has_value()) { std::cout << "  effort=" << reasoning_effort_name(*g_effort); }
+        if (think) {
+            std::cout << "  think-budget=";
+            if (think_budget > 0) { std::cout << think_budget; } else { std::cout << "unlimited"; }
+        }
         std::cout << "\n";
-        std::cout << "commands: /help /clear /stats /think on|off /system <text> /exit\n";
+        std::cout << "commands: /help /clear /stats /think on|off /effort low|medium|xhigh /system <text> /exit\n";
         std::cout.flush();
     };
     banner();
@@ -311,13 +341,31 @@ int run_chat(Engine& engine, const RequestOptions& request, bool think,
             }
             if (text == "/help") {
                 std::cout << "/clear 清空对话  /stats 统计  /think on|off 思考开关  "
+                             "/effort none|low|medium|xhigh|auto 思考等级  "
                              "/system <text> 设置系统提示  /exit 退出\n";
                 continue;
             }
             if (text.rfind("/think", 0) == 0) {
                 const std::string arg = trim_ascii(text.substr(6));
-                if (arg == "on") { think = true; } else if (arg == "off") { think = false; }
+                if (arg == "on") { think = true; g_effort.reset(); }
+                else if (arg == "off") { think = false; g_effort.reset(); }
                 std::cout << "[thinking " << (think ? "on" : "off") << "]\n";
+                continue;
+            }
+            if (text.rfind("/effort", 0) == 0) {
+                const std::string arg = trim_ascii(text.substr(7));
+                if (arg == "auto" || arg.empty()) {
+                    g_effort.reset();
+                    std::cout << "[effort auto, thinking " << (think ? "on" : "off") << "]\n";
+                } else {
+                    try {
+                        g_effort = parse_effort(arg);
+                        think    = (*g_effort != ReasoningEffort::None);
+                        std::cout << "[effort " << reasoning_effort_name(*g_effort) << "]\n";
+                    } catch (const std::exception& error) {
+                        std::cout << "[error] " << error.what() << "\n";
+                    }
+                }
                 continue;
             }
             if (text.rfind("/system", 0) == 0) {
@@ -338,7 +386,7 @@ int run_chat(Engine& engine, const RequestOptions& request, bool think,
         while (!done) {
             PromptInput input;
             input.messages                = history;
-            input.options.enable_thinking = think;
+            apply_thinking(input.options, think);
 
             ChatSink sink;
             sink.show_reasoning = think;
@@ -450,6 +498,7 @@ int run_chat(Engine& engine, const RequestOptions& request, bool think,
                 carry.parts.push_back(MessagePart{MessagePartKind::Text, carried, {}});
                 follow.messages.push_back(std::move(carry));
                 follow.options.enable_thinking = false;
+                follow.options.reasoning_effort.reset();
                 // AMD port: continuing the same assistant message made the model keep analysing
                 // (or stop immediately). A fresh, explicit user turn is the strongest signal to
                 // switch from reasoning to answering.
@@ -506,7 +555,8 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: ninfer_mini.exe <artifact> [prompt] [--ctx N] [--max-new N] "
                      "[--kv bf16|fp8|nvfp4|k8v4] [--no-graph] [--temp F] [--top-p F] [--top-k N] "
-                     "[--think] [--think-budget N] [--seed N] [--tasks FILE]\n";
+                     "[--think] [--think-budget N|0=unlimited] [--effort none|low|medium|xhigh] "
+                     "[--seed N] [--tasks FILE]\n";
         return 1;
     }
 
@@ -550,14 +600,14 @@ int main(int argc, char** argv) {
     std::string prompt    = "Hello!";
     std::string ids_file;
     std::string tasks_file;
-    std::uint32_t max_new = 64;
-    float temp            = 0.0F;
+    std::uint32_t max_new = 4096;
+    float temp            = 0.0F;   // greedy: fastest, verified on this artifact
     float top_p           = 1.0F;
     std::int32_t top_k    = 0;
-    float presence_penalty    = 0.0F;
+    float presence_penalty    = 0.0F;  // 0: penalising reasoning tokens truncates answers
     bool presence_penalty_set = false;
-    bool think            = false;
-    std::uint32_t think_budget = 2048;
+    bool think            = true;
+    std::uint32_t think_budget = 0;  // 0 = unlimited (no reasoning cap, no forced close)
     bool have_seed        = false;
     std::uint64_t seed    = 0;
     bool chat_mode        = false;
@@ -646,6 +696,9 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") { top_k = std::stoi(next()); }
         else if (a == "--think") { think = true; }
         else if (a == "--think-budget") { think_budget = static_cast<std::uint32_t>(std::stoul(next())); }
+        else if (a == "--no-think") { think = false; }
+        else if (a == "--effort") { g_effort = parse_effort(next());
+                                   think = (*g_effort != ReasoningEffort::None); }
         else if (a == "--seed") { seed = std::stoull(next()); have_seed = true; }
         else { prompt = a; }
     }
@@ -779,7 +832,7 @@ int main(int argc, char** argv) {
             msg.role    = ChatRole::User;
             msg.parts.push_back(MessagePart{MessagePartKind::Text, prompt, {}});
             input.messages.push_back(std::move(msg));
-            input.options.enable_thinking = think;
+            apply_thinking(input.options, think);
 
             prepared = engine.prepare(std::move(input));
         }

@@ -1784,8 +1784,14 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     // W4 retrieval: fold this chunk's pre-RoPE K/Q into the block index. The compact layer 0
     // call is the first full-attention layer of every chunk, so the position copy behind
     // begin_chunk happens once per chunk rather than once per layer.
+    //
+    // Prefill only: begin_chunk stages positions through a device-to-host copy and two stream
+    // synchronizations, neither of which a speculative verify round can do -- those rounds replay
+    // a captured CUDA graph, where the only possible answer to a host sync is
+    // hipErrorStreamCaptureUnsupported. The index exists to locate prompt pages on recall, and
+    // generated tokens land in pages that are still resident, so dropping them costs nothing.
     if (auto* retrieval = ninfer::models::qwen3_5::detail::KVRetrieval::instance();
-        retrieval != nullptr) {
+        retrieval != nullptr && ph == Phase::Prefill) {
         if (fidx == 0) {
             retrieval->begin_chunk(static_cast<const std::int32_t*>(rope_positions.data),
                                    static_cast<std::int32_t>(T), s);
@@ -1864,8 +1870,11 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     debug_layer_checksum("q-rope", fidx, qn, s);
     // Post-rope: qn/kn now hold exactly what the cache stores, so a page mean of these keys
     // dotted with the rotated query equals the mean true attention logit of that page.
+    // Prefill only, for the same reason as begin_chunk: the chunk state below is only refreshed
+    // by prefill, so letting a verify round fold its keys would write them into the previous
+    // chunk's page range. Skipping keeps the summaries exactly what the recall was trained on.
     if (auto* retrieval = ninfer::models::qwen3_5::detail::KVRetrieval::instance();
-        retrieval != nullptr) {
+        retrieval != nullptr && ph == Phase::Prefill) {
         retrieval->accumulate_keys(kn.data, fidx, s);
         retrieval->accumulate_query(qn.data, fidx, s);
     }

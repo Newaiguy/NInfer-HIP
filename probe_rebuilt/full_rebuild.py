@@ -140,7 +140,11 @@ def main():
         lib = os.path.join(OUT, "ninfer_hip.lib")
         if os.path.exists(lib):
             os.remove(lib)
-        r = subprocess.run([ar, "rcs", lib] + [os.path.join(OUT, m) for m in members],
+        rsp = os.path.join(OUT, "_ar_keep.rsp")
+        with open(rsp, "w", newline="\n", encoding="utf-8") as f:
+            for m in members:
+                f.write('"%s"\n' % os.path.join(OUT, m).replace("\\", "/"))
+        r = subprocess.run([ar, "rcs", lib, "@" + rsp.replace("\\", "/")],
                            capture_output=True, text=True, errors="replace", env=ENV, timeout=1200)
         if r.returncode != 0:
             print("ar failed:", r.stderr[:1000])
@@ -160,8 +164,14 @@ def main():
     lib = os.path.join(OUT, "ninfer_hip.lib")
     if os.path.exists(lib):
         os.remove(lib)
-    r = subprocess.run([ar, "rcs", lib] + objs, capture_output=True, text=True,
-                       errors="replace", env=ENV, timeout=1200)
+    # The object list exceeds the Windows command-line limit (WinError 206); pass it
+    # through an llvm-ar response file instead.
+    rsp = os.path.join(OUT, "_ar_all.rsp")
+    with open(rsp, "w", newline="\n", encoding="utf-8") as f:
+        for o in objs:
+            f.write('"%s"\n' % o.replace("\\", "/"))
+    r = subprocess.run([ar, "rcs", lib, "@" + rsp.replace("\\", "/")], capture_output=True,
+                       text=True, errors="replace", env=ENV, timeout=1200)
     if r.returncode != 0:
         print("ar failed:", r.stderr[:1000])
         return 1

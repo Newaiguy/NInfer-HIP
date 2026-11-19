@@ -1,5 +1,5 @@
 ﻿import io
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\execution\vision.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\execution\vision.cpp"
 s=io.open(p,encoding="utf-8").read()
 old="        copy_host(control.position_table_weights.data(), pos_weights, stream);\n"
 assert s.count(old)==1

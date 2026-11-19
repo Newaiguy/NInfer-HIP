@@ -1,5 +1,5 @@
 ﻿import io,json,glob,os
-p=r"D:\ninfer-hip-migrate\infer\src\models\qwen3_5\frontend\processor.cpp"
+p=r"D:\ninfer-hip-migrate\ninfer\src\models\qwen3_5\frontend\processor.cpp"
 s=io.open(p,encoding="utf-8").read()
 if "NINFER_BUILD_MARKER" not in s:
     a="        const bool pos_zero  = zero_env == nullptr || zero_env[0] != '0';"
