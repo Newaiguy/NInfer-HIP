@@ -9,6 +9,8 @@
 
 #include "ninfer/engine.h"
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
+
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
@@ -204,6 +206,115 @@ void apply_thinking(PromptOptions& options, bool think,
     }
 }
 
+using ToolCallContract = models::qwen3_5::frontend::ToolCallOutputContract;
+
+// OpenAI-shaped array for a finished assistant message.
+json tool_calls_json(const std::vector<GeneratedToolCall>& calls) {
+    json out = json::array();
+    for (std::size_t index = 0; index < calls.size(); ++index) {
+        out.push_back(json{{"id", "call_" + std::to_string(index)},
+                           {"type", "function"},
+                           {"function", json{{"name", calls.at(index).name},
+                                             {"arguments", calls.at(index).arguments_json}}}});
+    }
+    return out;
+}
+
+// Streaming deltas for the same calls: the first frame of each call carries id/type/name, the
+// arguments ride along whole because they are already a complete JSON string here.
+json tool_call_deltas_json(const std::vector<GeneratedToolCall>& calls) {
+    json out = json::array();
+    for (std::size_t index = 0; index < calls.size(); ++index) {
+        out.push_back(json{{"index", index},
+                           {"id", "call_" + std::to_string(index)},
+                           {"type", "function"},
+                           {"function", json{{"name", calls.at(index).name},
+                                             {"arguments", calls.at(index).arguments_json}}}});
+    }
+    return out;
+}
+
+// Fills options.tool_jsons from the request and reports whether calls must be parsed back out.
+// tool_choice "none" disables the whole path; an explicit function choice is not enforced here
+// because the engine has no constrained-decoding hook, the template-level rule is what Qwen uses.
+// `bare` receives the inner function object of every tool: the template wants the OpenAI wrapper
+// (it dumps each entry as JSON), while the output contract compiles names straight from the
+// definition, so a wrapper there leaves the contract empty and every call is dropped.
+bool parse_tools(const json& body, PromptOptions& options, std::vector<std::string>& bare) {
+    if (!body.contains("tools") || body.at("tools").is_null()) {
+        return false;
+    }
+    const auto& tools = body.at("tools");
+    if (!tools.is_array()) {
+        throw std::invalid_argument("tools must be an array");
+    }
+    if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) {
+        const auto& choice = body.at("tool_choice");
+        if (choice.is_string()) {
+            const std::string mode = choice.get<std::string>();
+            if (mode == "none") {
+                return false;
+            }
+            if (mode != "auto" && mode != "required") {
+                throw std::invalid_argument("tool_choice must be auto, none, required, or a function object");
+            }
+        } else if (!choice.is_object()) {
+            throw std::invalid_argument("tool_choice must be a string or an object");
+        }
+    }
+    for (const auto& tool : tools) {
+        if (!tool.is_object()) {
+            throw std::invalid_argument("each entry of tools must be an object");
+        }
+        // Accept both {"type":"function","function":{...}} and a bare function object.
+        if (tool.contains("function") && tool.at("function").is_object()) {
+            options.tool_jsons.push_back(tool.dump());
+            bare.push_back(tool.at("function").dump());
+            continue;
+        }
+        if (!tool.contains("name") || !tool.at("name").is_string()) {
+            throw std::invalid_argument("each tool needs a function name");
+        }
+        options.tool_jsons.push_back(json{{"type", "function"}, {"function", tool}}.dump());
+        bare.push_back(tool.dump());
+    }
+    return !options.tool_jsons.empty();
+}
+
+// Holds ordinary content back until terminal time: a tool call is only recognisable once its
+// closing marker arrived, and a client must never receive half a marker as assistant text.
+class ToolBufferedSink : public OutputSink {
+public:
+    ToolBufferedSink(std::shared_ptr<ChunkQueue> queue, std::string id, std::string model)
+        : queue_(std::move(queue)), id_(std::move(id)), model_(std::move(model)) {}
+
+    void start(GenerationStart) override {
+        queue_->push(sse_chunk(id_, model_, "content", "", true));
+    }
+    void progress(PromptProgress) override {}
+    void timing(GenerationTimingObservation) override {}
+
+    void publish(OutputDelta delta) override {
+        if (std::getenv("NINFER_TOOL_TRACE") != nullptr) {
+            std::fprintf(stderr, "[tool-trace] channel=%d text=%s\n",
+                         static_cast<int>(delta.channel), delta.text.c_str());
+        }
+        if (delta.channel == OutputChannel::Reasoning) {
+            queue_->push(sse_chunk(id_, model_, "reasoning_content", delta.text, false));
+            return;
+        }
+        content_ += delta.text;
+    }
+
+    const std::string& content() const { return content_; }
+
+private:
+    std::shared_ptr<ChunkQueue> queue_;
+    std::string id_;
+    std::string model_;
+    std::string content_;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -379,6 +490,23 @@ int main(int argc, char** argv) {
         }
         apply_thinking(input.options, think, effort);
 
+        bool tools_enabled = false;
+        std::vector<std::string> tool_definitions;
+        try {
+            tools_enabled = parse_tools(body, input.options, tool_definitions);
+        } catch (const std::exception& error) {
+            response.status = 400;
+            response.set_content(error_body(error.what(), "invalid_request_error"),
+                                 "application/json");
+            return;
+        }
+        std::shared_ptr<const ToolCallContract> tool_contract;
+        if (tools_enabled) {
+            tool_contract = models::qwen3_5::frontend::build_tool_call_output_contract(
+                tool_definitions, true);
+        }
+        constexpr std::size_t kMaxToolNameLength = 64;
+
         const auto messages = body.value("messages", json::array());
         for (const auto& message : messages) {
             if (!message.is_object()) {
@@ -427,6 +555,11 @@ int main(int argc, char** argv) {
         }
 
         ninfer::RequestOptions req_opts;
+        // Tool-call markup is model output, not chat scaffolding: without this the detokenizer
+        // drops the <tool_call> markers as special tokens and the assistant message comes back
+        // empty even though the model did emit a call.
+        req_opts.output.preserve_special_tokens = tools_enabled;
+        req_opts.output.tool_name_max_length    = static_cast<std::uint32_t>(kMaxToolNameLength);
         const std::uint32_t max_tokens =
             body.contains("max_tokens") ? body.value("max_tokens", 0U) : body.value("max_completion_tokens", 0U);
         // 0 (or a missing field) means "no explicit limit" from the caller: give the turn the same
@@ -473,23 +606,58 @@ int main(int argc, char** argv) {
 
         if (streaming) {
             auto queue = std::make_shared<ChunkQueue>();
-            auto sink  = std::make_shared<SseSink>(queue, request_id, model_name);
-            std::thread worker([&engine, &model_name, queue, sink, opts = req_opts,
+            std::shared_ptr<OutputSink> sink;
+            std::shared_ptr<ToolBufferedSink> tool_sink;
+            if (tool_contract) {
+                tool_sink = std::make_shared<ToolBufferedSink>(queue, request_id, model_name);
+                sink      = tool_sink;
+            } else {
+                sink = std::make_shared<SseSink>(queue, request_id, model_name);
+            }
+            std::thread worker([&engine, &model_name, queue, sink, tool_sink,
+                                contract = tool_contract, opts = req_opts,
                                 in = std::move(input), id = request_id]() mutable {
                 try {
                     std::lock_guard<std::mutex> guard(g_engine_mutex);
                     PreparedPrompt prepared = engine->prepare(std::move(in));
                     const GenerationResult result =
                         engine->generate(std::move(prepared), opts, sink.get());
+
+                    std::vector<GeneratedToolCall> calls = result.tool_calls;
+                    std::string content = result.content;
+                    if (calls.empty() && contract && tool_sink) {
+                        // Fallback only: the engine normally hands back parsed calls already.
+                        const auto parsed = models::qwen3_5::frontend::parse_qwen_tool_call_output(
+                            content, kMaxToolNameLength, *contract);
+                        calls   = parsed.tool_calls;
+                        content = parsed.content;
+                    }
+                    if (!calls.empty()) {
+                        json frame;
+                        frame["id"]      = id;
+                        frame["object"]  = "chat.completion.chunk";
+                        frame["created"] = 0;
+                        frame["model"]   = model_name;
+                        frame["choices"] = json::array(
+                            {{{"index", 0},
+                              {"delta", json{{"tool_calls", tool_call_deltas_json(calls)}}},
+                              {"finish_reason", nullptr}}});
+                        queue->push("data: " + frame.dump() + "\n\n");
+                    } else if (tool_sink && !content.empty()) {
+                        queue->push(sse_chunk(id, model_name, "content", content, false));
+                    }
+
                     json tail;
                     tail["id"]      = id;
                     tail["object"]  = "chat.completion.chunk";
                     tail["created"] = 0;
                     tail["model"]   = model_name;
-                    tail["choices"] = json::array({{{"index", 0},
-                                                    {"delta", json::object()},
-                                                    {"finish_reason",
-                                                     finish_reason_name(result.finish_reason)}}});
+                    tail["choices"] = json::array(
+                        {{{"index", 0},
+                          {"delta", json::object()},
+                          {"finish_reason", calls.empty()
+                                                ? finish_reason_name(result.finish_reason)
+                                                : "tool_calls"}}});
                     queue->push("data: " + tail.dump() + "\n\n");
                 } catch (const std::exception& error) {
                     const std::string message = error.what();
@@ -520,6 +688,11 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> guard(g_engine_mutex);
             PreparedPrompt prepared = engine->prepare(std::move(input));
             const GenerationResult result = engine->generate(std::move(prepared), req_opts);
+            if (std::getenv("NINFER_TOOL_TRACE") != nullptr) {
+                std::fprintf(stderr, "[tool-trace] nonstream finish=%d tokens=%zu content=%s\n",
+                             static_cast<int>(result.finish_reason),
+                             result.generated_token_ids.size(), result.content.c_str());
+            }
 
             if (streaming) {
                 // One delta carrying the finished text: OpenAI clients accept it, and per-token
@@ -546,15 +719,31 @@ int main(int argc, char** argv) {
                 return;
             }
 
+            std::vector<GeneratedToolCall> calls = result.tool_calls;
+            std::string content = result.content;
+            if (calls.empty() && tool_contract) {
+                // Fallback only: the engine normally hands back parsed calls already.
+                const auto parsed = models::qwen3_5::frontend::parse_qwen_tool_call_output(
+                    content, kMaxToolNameLength, *tool_contract);
+                calls   = parsed.tool_calls;
+                content = parsed.content;
+            }
+            json message = json{{"role", "assistant"}};
+            message["content"] = calls.empty() ? json(content) : json(nullptr);
+            if (!calls.empty()) {
+                message["tool_calls"] = tool_calls_json(calls);
+            }
+
             json answer;
             answer["id"]      = request_id;
             answer["object"]  = "chat.completion";
             answer["created"] = 0;
             answer["model"]   = model_name;
-            answer["choices"] = json::array({{{"index", 0},
-                                              {"message", json{{"role", "assistant"},
-                                                               {"content", result.content}}},
-                                              {"finish_reason", finish_reason_name(result.finish_reason)}}});
+            answer["choices"] = json::array(
+                {{{"index", 0},
+                  {"message", message},
+                  {"finish_reason", calls.empty() ? finish_reason_name(result.finish_reason)
+                                                  : "tool_calls"}}});
             answer["usage"] = json{{"prompt_tokens", result.prompt.prompt_tokens},
                                    {"completion_tokens", result.generated_token_ids.size()},
                                    {"total_tokens", result.prompt.prompt_tokens +
