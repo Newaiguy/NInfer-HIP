@@ -8,6 +8,7 @@
 // not been audited for concurrent requests yet, so the mutex is a correctness guard, not a throttle.
 
 #include "ninfer/engine.h"
+#include "ninfer/cli_engine_flags.h"
 
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
@@ -335,73 +336,55 @@ int main(int argc, char** argv) {
     std::string api_key;
     std::string model_name = "ninfer-qwen3";
     bool default_think            = true;
+    bool want_vision              = true;
     std::optional<ReasoningEffort> default_effort = ReasoningEffort::Medium;  // default tier: medium
 
+    try {
     for (int index = 2; index < argc; ++index) {
         const std::string argument = argv[index];
         auto next                  = [&]() -> std::string {
             return (index + 1 < argc) ? argv[++index] : std::string{};
         };
-        if (argument == "--ctx") {
-            const std::uint32_t context = static_cast<std::uint32_t>(std::stoul(next()));
-            options.max_context         = context;
-            options.kv_capacity         = KvCapacityPolicy::explicit_capacity(context);
-        } else if (argument == "--kv") {
-            const std::string mode = next();
-            // The engine never reads NINFER_KV: the KV storage format has to be applied to the
-            // engine options here, otherwise the API path silently runs the default bf16 cache
-            // no matter what --kv says.
-            if (mode == "bf16") {
-                options.kv_cache = KvCacheStorage::BFloat16;
-            } else if (mode == "int8") {
-                options.kv_cache = KvCacheStorage::Int8Group64;
-            } else if (mode == "fp8") {
-                options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
-            } else if (mode == "nvfp4") {
-                options.kv_cache = KvCacheStorage::Nvfp4Group16;
-            } else if (mode == "k8v4") {
-                options.kv_cache = KvCacheStorage::Fp8KeyNvfp4Value;
-            } else if (mode == "rk4v4-e8" || mode == "rk4v4") {
-                options.kv_cache = KvCacheStorage::RotatedInt4KeyInt4ValueE8;
-            } else {
-                throw std::invalid_argument("invalid --kv value: " + mode);
-            }
-            _putenv_s("NINFER_KV", mode.c_str());
-        } else if (argument == "--resident-tokens") {
-            _putenv_s("NINFER_RESIDENT_TOKENS", next().c_str());
-        } else if (argument == "--sink-tokens") {
-            _putenv_s("NINFER_SINK_TOKENS", next().c_str());
-        } else if (argument == "--archive-mib") {
-            const std::string value = next();
-            _putenv_s("NINFER_KV_ARCHIVE_MIB", value.c_str());
-            _putenv_s("NINFER_KV_ARCHIVE", "1");
-        } else if (argument == "--kv-retrieval") {
-            _putenv_s("NINFER_KV_RETRIEVE", next().c_str());
-        } else if (argument == "--kv-recall-pages") {
-            _putenv_s("NINFER_KV_RECALL_PAGES", next().c_str());
-        } else if (argument == "--spec") {
-            _putenv_s("NINFER_SPEC", next().c_str());
-        } else if (argument == "--draft-tokens") {
-            _putenv_s("NINFER_DRAFT_TOKENS", next().c_str());
-        } else if (argument == "--port") {
+        if (argument == "--port") {
             port = std::stoi(next());
         } else if (argument == "--host") {
             host = next();
         } else if (argument == "--api-key") {
             api_key = next();
-        } else if (argument == "--think") { default_think = true; default_effort.reset();
-        } else if (argument == "--no-think") { default_think = false; default_effort.reset();
-        } else if (argument == "--effort") { default_effort = parse_effort_name(next());
-                                           default_think = (*default_effort != ReasoningEffort::None);
+        } else if (argument == "--vision") {
+            want_vision = true;
+        } else if (argument == "--no-vision") {
+            want_vision = false;
         } else if (argument == "--model-name") {
             model_name = next();
+        } else if (argument == "--think") {
+            default_think = true;
+            default_effort.reset();
+        } else if (argument == "--no-think") {
+            default_think = false;
+            default_effort.reset();
+        } else if (argument == "--effort") {
+            default_effort = parse_effort_name(next());
+            default_think  = (*default_effort != ReasoningEffort::None);
+        } else if (cli::engine_flag_requires_value(argument)) {
+            // Engine-level flags go through the shared layer: the CLI and both servers must give the
+            // same flag the same meaning (a hand-rolled --kv used to only export an unread variable).
+            static_cast<void>(cli::apply_engine_flag(argument, next(), options));
         } else {
             std::fprintf(stderr, "[serve] ignoring unknown argument %s\n", argument.c_str());
         }
     }
+    } catch (const std::exception& error) {
+        // A bad flag must read as a bad flag, not as an abort with an empty log.
+        std::fprintf(stderr, "[serve] error: %s\n", error.what());
+        const std::string_view flags = cli::engine_flag_usage();
+        std::fprintf(stderr, "engine flags:\n       %.*s\n", static_cast<int>(flags.size()),
+                     flags.data());
+        return 2;
+    }
 
     std::fprintf(stderr, "[serve] loading %s\n", options.artifact_path.c_str());
-    options.enable_vision = true;
+    options.enable_vision = want_vision;
     // Pristine copy for the text-only retry; options itself is moved into the first attempt.
     EngineOptions text_only = options;
     text_only.enable_vision = false;

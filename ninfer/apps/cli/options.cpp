@@ -1,4 +1,5 @@
 #include "options.h"
+#include "ninfer/cli_engine_flags.h"
 #include "product/speculative_options.h"
 
 #include <cerrno>
@@ -52,29 +53,9 @@ float parse_float(const char* text, std::string_view label, float minimum, float
     return static_cast<float>(value);
 }
 
-KvCacheStorage parse_kv_cache(std::string_view text) {
-    if (text == "bf16") { return KvCacheStorage::BFloat16; }
-    if (text == "int8") { return KvCacheStorage::Int8Group64; }
-    if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
-    if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
-}
-
 KvCapacityPolicy parse_kv_capacity(const char* text) {
     if (std::string_view(text) == "auto") { return KvCapacityPolicy::automatic(); }
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
-}
-
-ReasoningEffort parse_reasoning_effort(std::string_view text) {
-    if (text == "none") { return ReasoningEffort::None; }
-    if (text == "minimal") { return ReasoningEffort::Minimal; }
-    if (text == "high") { return ReasoningEffort::High; }
-    if (text == "max") { return ReasoningEffort::Max; }
-    if (text == "low") { return ReasoningEffort::Low; }
-    if (text == "medium") { return ReasoningEffort::Medium; }
-    if (text == "xhigh") { return ReasoningEffort::XHigh; }
-    throw std::invalid_argument("invalid reasoning-effort: " + std::string(text));
 }
 
 } // namespace
@@ -134,7 +115,7 @@ Options parse_options(int argc, char** argv) {
             options.messages_path = value(arg);
         } else if (arg == "--max-new") {
             options.max_new = parse_u32(value(arg), "max-new");
-        } else if (arg == "--max-context") {
+        } else if (arg == "--max-context" || arg == "--ctx") {
             options.max_context = parse_u32(value(arg), "max-context");
         } else if (arg == "--kv-capacity") {
             options.kv_capacity  = parse_kv_capacity(value(arg));
@@ -143,8 +124,8 @@ Options parse_options(int argc, char** argv) {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
-        } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value(arg));
+        } else if (arg == "--kv-dtype" || arg == "--kv") {
+            options.kv_cache = parse_kv_storage(value(arg));
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
@@ -155,11 +136,11 @@ Options parse_options(int argc, char** argv) {
             options.raw_output = true;
         } else if (arg == "--print-token-ids") {
             options.print_token_ids = true;
-        } else if (arg == "--no-thinking") {
+        } else if (arg == "--no-thinking" || arg == "--no-think") {
             options.enable_thinking = false;
         } else if (arg == "--thinking-budget") {
             options.thinking_budget = parse_u32(value(arg), "thinking-budget");
-        } else if (arg == "--reasoning-effort") {
+        } else if (arg == "--reasoning-effort" || arg == "--effort") {
             options.reasoning_effort = parse_reasoning_effort(value(arg));
         } else if (arg == "--vision") {
             options.enable_vision = true;
