@@ -1,11 +1,7 @@
-import subprocess
-inp=r'D:\ninfer-hip-migrate\build\_bat_in4.txt'
-f=open(inp,'rb')
-r=subprocess.run(['cmd','/c',r'D:\ninfer-hip-migrate\build\chat_dbg2.bat'],stdin=f,capture_output=True,timeout=600)
-f.close()
-out=r.stdout.decode('utf-8','replace')
-err=r.stderr.decode('utf-8','replace')
-print('=== STDOUT LEN',len(out))
-print(out.replace(chr(13),''))
-print('=== STDERR LEN',len(err))
-print(err[-800:])
+﻿import json, urllib.request
+BASE = "http://127.0.0.1:8107"
+tools = [{"type": "function", "function": {"name": "get_building_count", "description": "Return how many buildings exist in the Xi Street dataset.", "parameters": {"type": "object", "properties": {"park": {"type": "string"}}, "required": ["park"]}}}]
+body = {"model": "ninfer-qwen3", "messages": [{"role": "user", "content": "用工具查一下熙街有几栋楼。"}], "tools": tools, "max_tokens": 300, "temperature": 0}
+req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body, ensure_ascii=False).encode(), headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=900) as r:
+    print(r.read().decode()[:600])
