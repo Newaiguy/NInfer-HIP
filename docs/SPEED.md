@@ -83,3 +83,26 @@ Readings:
   128K, int4 d1 collapses to 9.5).
 - **bf16 cannot go past ~128K with the window**: 196K aborts with `hipErrorLaunchFailure`
   inside `infer/src/core/device.cu:132`; without a window bf16 tops out near 49K tokens.
+
+## Middle-context arms: int4, window vs no window, depth 5/6/7 (2026-11-20, r7 / D689A367)
+
+Raw: `build/_midctx_sweep.json`; script: `build/_midctx_sweep.py`.
+
+| prompt | window | d5 | d6 | d7 | d1 (ref) |
+|---|---|---|---|---|---|
+| 63K | off | 34.3 | 28.5 | 24.9 | 37.4 |
+| 63K | **on** | **45.8** | 29.4 | 24.7 | 41.8 (d2 43.2) |
+| 79K | off | 29.6 | 25.4 | 21.8 | 42.1 |
+| 79K | **on** | **45.4** | 38.1 | 32.7 | - |
+| 95K | on | 26.5 | - | - | 41.4 |
+| 127K | on | 18.3 | - | - | 42.9 |
+| 195K | on | 24.5 | - | - | 43.5 |
+
+Readings:
+
+- The window is worth 10-16 t/s at 64K-80K even for d5 (45.8 vs 34.3; 45.4 vs 29.6): a bounded
+  attention scan beats a whole-prompt scan by a wide margin.
+- **d5 wins under the window up to 80K** (45.4-45.8), then falls off a cliff at 95K (26.5) and
+  127K (18.3). d6/d7 always lose except d6 at 79K (38.1, still below d5's 45.4).
+- Therefore the middle preset is `int4 + 32K window + ctx 81920 + --draft-tokens 5` and it must
+  pass the depth **explicitly**: the automatic rule (`>32768 -> 1`) would otherwise pick d1 (41.8).
