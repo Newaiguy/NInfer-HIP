@@ -915,17 +915,19 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .capacity            = options.max_context,
         .max_concurrency     = options.max_concurrency,
         .prefill_chunk       = std::min(options.prefill_chunk, options.max_context),
-        // Measured 2026-11-18 (RX 9070 XT, 32K resident window + 4 GiB archive + recall, ctx 262144,
-        // same corpus family, --no-think, 32 generated tokens). Every row is the same-corpus depth sweep:
-        //   8K   d5 62.2  > d1 52.2          24K  d5 52.2  > d3 50.7 > d2 48.9
-        //   31K  d5 47.6  > d1 44.3 > d2 44.8      63K  d5 45.6 > d1 43.8 > d2 42.4
-        //   80K  d2 42.6 ~ d1 42.1 > d5 34.0               95K  d1 44.0 > d2 36.1 > d5 22.0
-        //   251K d1 36.8 > d2 32.6 > d3 25.9
-        // Depth 5 bends over between 63K (45.6 t/s) and 80K (34.0) and collapses to 22.0 by 95K
-        // (reproduced), so the crossover is ~64K rather than 16K. Depth 2 never wins any row.
+        // Measured 2026-11-20 (RX 9070 XT, int4 KV rk4v4-e8, no KV window, same corpus family,
+        // --no-think, 32 generated tokens; a row only counts when the needle came back):
+        //   8K   d5 63.7 > d2 55.8 > d1 53.9          32K  d5 47.5 > d1 45.9 > d2 45.4
+        //   64K  d1 37.4 > d2 34.7 > d5 34.1          96K  d1 30.6 > d2 28.3
+        //   128K d1 9.5  > d2 8.4   (no window: the attention scan owns the step)
+        //   251K d1 40.3 > d2 39.5  (32K resident window + 4 GiB archive)
+        // Depth 5 wins up to 32K and already loses at 64K, so the crossover sits between those two
+        // rows; one depth has to serve every request, hence the edge at 32K. Depth 2 never wins.
+        // The 251K row is the reason the window exists at all: without it the same engine collapses
+        // to 9.5 t/s at 128K, with it a 250K decode still runs at 40 t/s.
         .draft_window        = options.speculative.draft_tokens != 0
                                    ? options.speculative.draft_tokens
-                                   : (options.max_context > 65536U ? 1U : 5U),
+                                   : (options.max_context > 32768U ? 1U : 5U),
         .speculative_backend = options.speculative.backend,
         .kv_storage          = options.kv_cache,
         .proposal_head       = options.speculative.proposal_head,
