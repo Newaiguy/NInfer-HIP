@@ -55,3 +55,31 @@
 而命中率随文本内容波动 —— 所以 d2 只在个别语料上赢 3%，在另一些上亏 19%。
 
 **结论：长上下文一律 d1。** 自动档规则 `--ctx > 32768 取 1` 与此一致，无需覆盖。
+
+## KV dtype: what actually matters (2026-11-20, r7 / sha D689A367)
+
+All arms: 32K resident window + 4 GiB archive, `--draft-tokens 1 --no-think`, needle must hit.
+Raw: `build/_dtype_sweep.json`; script `build/_dtype_sweep.py`.
+
+| prompt | rk4v4-e8 (int4) | int8 | bf16 |
+|---|---|---|---|
+| 63K | **43.2** | 4.7 (MISS) | 41.8 |
+| 95K | **42.9** | — | 41.0 |
+| 127K | **42.1** | — | 40.3 |
+| 195K | **42.3** | 6.6 (MISS) | crash: `hipErrorLaunchFailure` (device.cu:132) |
+| 249K | 40.3 | — | — |
+
+Readings:
+
+- **int8 is not usable.** The geometry exists (`ninfer/src/core/paged_kv_storage.h:76-78`,
+  `KvCacheStorage::Int8Group64`, 256-d head only) but the kernels do not produce correct output:
+  4.7 t/s at 63K and 6.6 t/s at 195K, answer MISS in both cases. Treat `--kv int8` as unsupported.
+- **int8 is also bigger, not smaller.** Per (token, head): int4 `rk4v4-e8` = 192 B key + 160 B value
+  = 352 B; int8 = 384 B key + 384 B value = 768 B (2.18x). Measured token cost: int4 17,920 B,
+  int8 ~39 KB, bf16 65,536 B. So going 8-bit buys nothing except a bit more capacity than bf16.
+- **bf16 with the window is only 2-4% behind int4** (41.8 / 41.0 / 40.3 vs 43.2 / 42.9 / 42.1).
+  With a 32K window the KV scan is a small slice of a ~23 ms weight-streaming step, so the dtype
+  barely shows; dtype only becomes decisive when the window is large or absent (no window at
+  128K, int4 d1 collapses to 9.5).
+- **bf16 cannot go past ~128K with the window**: 196K aborts with `hipErrorLaunchFailure`
+  inside `infer/src/core/device.cu:132`; without a window bf16 tops out near 49K tokens.
