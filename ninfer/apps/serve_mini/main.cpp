@@ -337,6 +337,8 @@ int main(int argc, char** argv) {
     std::string model_name = "ninfer-qwen3";
     bool default_think            = true;
     bool want_vision              = true;
+    // Context-cache (stable-prefix reuse) host budget in MiB. -1 keeps the engine default.
+    long cache_mib                = -1;
     std::optional<ReasoningEffort> default_effort = ReasoningEffort::Medium;  // default tier: medium
 
     try {
@@ -357,6 +359,8 @@ int main(int argc, char** argv) {
             want_vision = false;
         } else if (argument == "--model-name") {
             model_name = next();
+        } else if (argument == "--cache-mib") {
+            cache_mib = std::stol(next());
         } else if (argument == "--think") {
             default_think = true;
             default_effort.reset();
@@ -385,6 +389,18 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[serve] loading %s\n", options.artifact_path.c_str());
     options.enable_vision = want_vision;
+    if (cache_mib >= 0) {
+        // Pinned host KV for the stable-prefix cache. The engine default is 8 GiB, which this
+        // box cannot spare next to the weights and the archive, so the cache silently misses and
+        // every agent turn re-prefills its whole context.
+        options.context_cache.enabled = cache_mib > 0;
+        if (cache_mib > 0) {
+            options.context_cache.host_kv_capacity_bytes =
+                static_cast<std::size_t>(cache_mib) << 20;
+        }
+        std::fprintf(stderr, "[serve] context cache: %s%ld MiB\n",
+                     cache_mib > 0 ? "" : "disabled, was ", cache_mib > 0 ? cache_mib : 0L);
+    }
     // Pristine copy for the text-only retry; options itself is moved into the first attempt.
     EngineOptions text_only = options;
     text_only.enable_vision = false;
@@ -471,6 +487,16 @@ int main(int argc, char** argv) {
         }
 
         PromptInput input;
+        // Stable-prefix reuse: an agent client resends the whole conversation every turn. With a
+        // session key the engine keeps the already-prefilled prefix and only prefills the delta;
+        // without one, every turn re-reads the whole 30-45K context (~620 tok/s = 50-75 s).
+        {
+            std::string session = request.get_header_value("X-Session-Id");
+            if (session.empty() && body.contains("user") && body.at("user").is_string()) {
+                session = body.at("user").get<std::string>();
+            }
+            input.context_cache.session_key = session.empty() ? std::string("default") : session;
+        }
         bool think = body.value("enable_thinking", default_think);
         std::optional<ReasoningEffort> effort = default_effort;
         std::string effort_text;
@@ -577,7 +603,11 @@ int main(int argc, char** argv) {
         // 0 (or a missing field) means "no explicit limit" from the caller: give the turn the same
         // working budget the CLI uses instead of asking the engine for zero tokens.
         req_opts.execution.requested_output_tokens = max_tokens != 0U ? max_tokens : 8192U;
-    req_opts.execution.allow_prefix_reuse = false;
+    // Reuse the engine's stable-prefix cache. Agent clients (Hermes, any OpenAI SDK)
+    // resend the whole conversation every turn: without this every request re-prefills
+    // the full 30-45K context at ~600 t/s, i.e. 50-75 s per turn, which in a wall-clock
+    // measurement looks exactly like "decode collapsed to 1 tok/s".
+    req_opts.execution.allow_prefix_reuse = true;
         // Greedy by default (fastest on this artifact); request fields override.
   req_opts.execution.sampling.presence_penalty   = 0.0F;
   req_opts.execution.sampling.frequency_penalty  = 0.0F;
