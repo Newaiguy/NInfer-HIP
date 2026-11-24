@@ -1154,7 +1154,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     if (!workspace_plan.vision) {
                         throw std::logic_error("active Vision prefill lost its workspace plan");
                     }
-                    mark_workspace_usage(workspace_plan.vision->capacity_bytes);
+                    // Under --vision-lazy the plan deliberately keeps the vision workspace out of
+                    // the reservation (that is where the extra KV capacity comes from), so booking
+                    // its size here would inflate the reported peak by a buffer that the plan never
+                    // reserved. The arena is per request and is accounted by its own allocation.
+                    if (!vision_lazy) {
+                        mark_workspace_usage(workspace_plan.vision->capacity_bytes);
+                    }
                     result = execution::prefill_multimodal_chunk(schedule_state, staged.prompt,
                                                                  *staged.vision, remaining,
                                                                  split_frontier, final_candidate);
