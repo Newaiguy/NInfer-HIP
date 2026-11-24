@@ -16,6 +16,7 @@ SOURCES = [
     (os.path.join(ROOT, "build", "_capacity_text_only.json"), "纯文本（`--no-vision`）"),
     (os.path.join(ROOT, "build", "_capacity_bf16_edge.json"), None),
     (os.path.join(ROOT, "build", "_capacity_vision.json"), "开启视觉（默认）"),
+    (os.path.join(ROOT, "build", "_cap_r13_lazy.json"), "视觉懒加载（`--vision --vision-lazy`）"),
 ]
 OUT = os.path.join(ROOT, "docs", "CAPACITY.md")
 
@@ -33,13 +34,16 @@ def limit_tokens(row):
 
 
 def merge():
-    text, vision, exe = [], [], None
+    text, vision, lazy, exe = [], [], [], None
     seen = set()
     for path, kind in SOURCES:
         data = load(path)
         if not data:
             continue
         exe = exe or data.get("exe")
+        if "lazy" in os.path.basename(path):
+            lazy.extend(data["rows"])
+            continue
         text_only = "vision" not in os.path.basename(path)
         for row in data["rows"]:
             key = (text_only, row["dtype"], row["ctx"])
@@ -48,7 +52,7 @@ def merge():
             seen.add(key)
             row["text_only"] = text_only
             (text if text_only else vision).append(row)
-    return text, vision, exe
+    return text, vision, lazy, exe
 
 
 def table(rows, with_retry):
@@ -87,7 +91,7 @@ def ceiling(rows, dtype):
 
 
 def main():
-    text, vision, exe = merge()
+    text, vision, lazy, exe = merge()
     if not exe or not text:
         raise SystemExit("missing capacity data")
     size = os.path.getsize(exe)
@@ -127,6 +131,15 @@ def main():
                     if r["ok"] and r["dtype"] == dtype and limit_tokens(r) is None]
             out.append(f"- **{dtype}**：视觉可用上限 **{max(good):,}** token" if good
                        else f"- **{dtype}**：没有一档能在开视觉下直接起")
+        out.append("")
+
+    if lazy:
+        out.append("## 视觉懒加载时的容量（`--vision --vision-lazy`）\n")
+        out.append(table(lazy, True))
+        out.append("")
+        good = sorted(r["ctx"] for r in lazy if r["ok"] and limit_tokens(r) is None)
+        if good:
+            out.append(f"- 视觉可用上限 **{good[-1]:,}** token（无预留、带图请求按需分配工作区）")
         out.append("")
 
     out.append("## 什么时候必须开 KV 窗口\n")

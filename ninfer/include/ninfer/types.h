@@ -174,6 +174,13 @@ struct EngineOptions {
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
+    // Keep the vision tower resident in host memory and bind its device
+    // workspace only when a request actually carries media.  Off means the
+    // historical behaviour: reserve the vision workspace up front.
+    bool vision_lazy                       = false;
+    // Seconds of no vision traffic after which the lazy workspace is released
+    // again (0 = never release).  Ignored when vision_lazy is false.
+    std::uint32_t vision_idle_seconds      = 300;
     bool use_cuda_graph                    = true;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;

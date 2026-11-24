@@ -730,7 +730,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             std::min<std::uint64_t>(plan.capacity, kMaximumVisionItemTokens));
         out.vision = execution::VisionContext::plan_workspace(
             *parameters.model.config().vision, *parameters.vision, merged, out.general_capacity);
-        out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
+        if (!plan.features.vision_lazy) {
+            out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
+        }
     }
     return out;
 }

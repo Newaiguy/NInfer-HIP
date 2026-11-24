@@ -337,6 +337,8 @@ int main(int argc, char** argv) {
     std::string model_name = "ninfer-qwen3";
     bool default_think            = true;
     bool want_vision              = true;
+    bool lazy_vision              = false;
+    long vision_idle_seconds      = 300;
     // Context-cache (stable-prefix reuse) host budget in MiB. -1 keeps the engine default.
     long cache_mib                = -1;
     std::optional<ReasoningEffort> default_effort = ReasoningEffort::Medium;  // default tier: medium
@@ -357,6 +359,12 @@ int main(int argc, char** argv) {
             want_vision = true;
         } else if (argument == "--no-vision") {
             want_vision = false;
+        } else if (argument == "--vision-lazy") {
+            // Keep the vision tower in host memory and bind its device workspace on first use.
+            lazy_vision = true;
+        } else if (argument == "--vision-idle-seconds") {
+            vision_idle_seconds = std::stol(next());
+            if (vision_idle_seconds < 0) { throw std::invalid_argument("--vision-idle-seconds must be >= 0"); }
         } else if (argument == "--model-name") {
             model_name = next();
         } else if (argument == "--cache-mib") {
@@ -389,6 +397,8 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[serve] loading %s\n", options.artifact_path.c_str());
     options.enable_vision = want_vision;
+    options.vision_lazy = lazy_vision;
+    options.vision_idle_seconds = static_cast<std::uint32_t>(vision_idle_seconds);
     if (cache_mib >= 0) {
         // Pinned host KV for the stable-prefix cache. The engine default is 8 GiB, which this
         // box cannot spare next to the weights and the archive, so the cache silently misses and

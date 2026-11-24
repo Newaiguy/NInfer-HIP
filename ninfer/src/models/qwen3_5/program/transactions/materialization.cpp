@@ -344,11 +344,18 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             if (!workspace_plan.vision) {
                 throw std::logic_error("Vision prefill has no startup workspace plan");
             }
+            DeviceSpan vision_backing{workspace_storage.base(), workspace_storage.capacity()};
+            if (vision_lazy) {
+                // Lazy vision: startup skipped the vision workspace reserve, so give this media
+                // request its own arena instead of borrowing a slice of the general workspace.
+                request.prefill->vision_workspace =
+                    std::make_unique<DeviceArena>(workspace_plan.vision->capacity_bytes);
+                vision_backing = DeviceSpan{request.prefill->vision_workspace->base(),
+                                            request.prefill->vision_workspace->capacity()};
+            }
             request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
-                device, parameters,
-                DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
-                *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
-                vision_handoff_peak_bytes);
+                device, parameters, vision_backing, *workspace_plan.vision,
+                request.prefill->prompt, *request.prefill->vision_plan, vision_handoff_peak_bytes);
         }
         request.prefill->elapsed_seconds =
             std::chrono::duration<double>(Clock::now() - host_started).count();

@@ -410,7 +410,9 @@ struct RequestControl {
     struct Prefill {
         PreparedPromptData prompt;
         std::optional<VisionPrefillPlan> vision_plan;
-        std::unique_ptr<execution::VisionPrefillSession> vision;
+        // Declared before the session so the arena outlives the span it lent to it.
+    std::unique_ptr<DeviceArena> vision_workspace;
+    std::unique_ptr<execution::VisionPrefillSession> vision;
         std::vector<CaptureGroup> capture_groups;
         std::size_t next_capture            = 0;
         std::uint64_t pending_capture_offer = 0;
@@ -572,6 +574,9 @@ public:
     const KvCacheStorage kv_storage;
     const ProposalHead proposal_head;
     const bool vision_enabled;
+    // --vision-lazy: the startup plan keeps the vision workspace out of the device reservation, so
+    // a media request owns a dedicated arena for its prefill instead of a slice of the workspace.
+    const bool vision_lazy;
     const bool use_cuda_graph;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;
