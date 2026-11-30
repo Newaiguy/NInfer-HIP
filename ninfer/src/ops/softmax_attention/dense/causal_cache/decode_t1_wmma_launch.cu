@@ -48,7 +48,7 @@ Tensor allocate_stat(WorkspaceArena& workspace, std::int32_t q_heads, std::int32
 }
 
 template <typename CacheInput, bool KFp16, bool KQ4, bool KFp8 = false, bool KInt4E8 = false,
-          bool KInt8 = false>
+          bool KInt8 = false, bool KInt8Key = false>
 void launch_partials(std::int32_t q_heads, std::int32_t splits, std::int32_t kv_heads,
                      const Tensor& q, const Tensor& q_stage, const Tensor& positions,
                      PagedKVBatchLayerView cache, const std::int32_t* tab_rows,
@@ -143,7 +143,8 @@ void launch_partials(std::int32_t q_heads, std::int32_t splits, std::int32_t kv_
         static const bool simt_group = [] {
             const char* e = std::getenv("NINFER_SIMT_GROUP");
             if (e != nullptr) { return e[0] != '0'; }
-            return !KInt4E8;
+            // rk8v4 also takes the 2-row CTA (an int8 K row is 512B, still far below L2).
+            return !KInt4E8 && !KInt8Key;
         }();
         // NINFER_SKIP_ATTN_SIMT=1 makes the SIMT partial kernel write neutral partials and
         // return, which isolates the K/V read + online softmax cost from the projections.
@@ -165,12 +166,12 @@ void launch_partials(std::int32_t q_heads, std::int32_t splits, std::int32_t kv_
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &occ_group,
                     causal_decode_t1_simt_partial_kernel<CausalD256H24Kv4, CacheInput, KFp16, KQ4,
-                                                         KFp8, KInt4E8, kGroupRows>,
+                                                         KFp8, KInt4E8, kGroupRows, KInt8Key>,
                     kSimtThreadsC, 0);
                 cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &occ_pair,
                     causal_decode_t1_simt_partial_kernel<CausalD256H24Kv4, CacheInput, KFp16, KQ4,
-                                                         KFp8, KInt4E8, 2>,
+                                                         KFp8, KInt4E8, 2, KInt8Key>,
                     kSimtThreadsC, 0);
                 std::fprintf(stderr, "[attn-occ] group_rows CTAs/SM=%d  pair_rows CTAs/SM=%d\n",
                              occ_group, occ_pair);
@@ -198,7 +199,7 @@ void launch_partials(std::int32_t q_heads, std::int32_t splits, std::int32_t kv_
         if (q_heads == CausalD256H24Kv4::QHeads) {
             if (simt_group) {
                 causal_decode_t1_simt_partial_kernel<CausalD256H24Kv4, CacheInput, KFp16, KQ4,
-                                                     KFp8, KInt4E8, kGroupRows>
+                                                     KFp8, KInt4E8, kGroupRows, KInt8Key>
                     <<<sg_group, kSimtThreadsC, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(q.data), input,
                         static_cast<__nv_bfloat16*>(cache.k_pages.data),
@@ -211,7 +212,7 @@ void launch_partials(std::int32_t q_heads, std::int32_t splits, std::int32_t kv_
                         g_simt_batch.acc_stride, g_simt_batch.stat_stride);
             } else {
                 causal_decode_t1_simt_partial_kernel<CausalD256H24Kv4, CacheInput, KFp16, KQ4,
-                                                     KFp8, KInt4E8, 2>
+                                                     KFp8, KInt4E8, 2, KInt8Key>
                     <<<sg, kSimtThreadsC, 0, stream>>>(
                         static_cast<const __nv_bfloat16*>(q.data), input,
                         static_cast<__nv_bfloat16*>(cache.k_pages.data),
@@ -554,6 +555,12 @@ void launch_partials_for_storage(KvCacheStorage storage, std::int32_t q_heads,
                                                                partial_acc, partial_m, partial_l,
                                                                out, token_base, stream);
         return;
+    case KvCacheStorage::RotatedInt8KeyInt4ValueE8:
+        // rk8v4: int8 K codes + packed int4 V, SIMT decoder with int8 dot product.
+        launch_partials<CacheInput, false, false, false, false, false, true>(
+            q_heads, splits, kv_heads, q, q_stage, positions, cache, tab_rows, table_stride, scale,
+            input, partial_acc, partial_m, partial_l, out, token_base, stream);
+        return;
     case KvCacheStorage::Int8Group64:
         // Int8Group64 decode rides the KInt8 WMMA kernel (rotated-Q staging, G64
         // dequant of K/V): the KV bytes are halved vs bf16 and the WMMA QK/PV path
@@ -872,7 +879,8 @@ bool causal_decode_t1_simt_multi_token_launch(const Tensor& q, const Tensor& k, 
     if (cache.storage != KvCacheStorage::BFloat16 && cache.storage != KvCacheStorage::Fp16 &&
         cache.storage != KvCacheStorage::Q4_0 &&
         cache.storage != KvCacheStorage::Fp8E4M3Row256 &&
-        cache.storage != KvCacheStorage::RotatedInt4KeyInt4ValueE8) {
+        cache.storage != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+        cache.storage != KvCacheStorage::RotatedInt8KeyInt4ValueE8) {
         return false;
     }
     static const bool simt_off = [] {

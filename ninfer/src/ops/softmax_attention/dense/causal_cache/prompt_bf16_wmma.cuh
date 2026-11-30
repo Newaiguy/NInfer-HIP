@@ -148,7 +148,8 @@ __device__ __forceinline__ int causal_prompt_wmma_ps(int q, int t) {
 // otherwise it is bf16 (the bf16 WMMA PV operand). KQ4: V plane is ggml q4_0,
 // dequantized to fp16. Keys beyond max_query_abs are zeroed (the causal mask drops
 // them, but the padded cache tail must never feed NaNs).
-template <typename Geometry, bool KFp16, bool KQ4, bool KInt8, bool KInt4 = false>
+template <typename Geometry, bool KFp16, bool KQ4, bool KInt8, bool KInt4 = false,
+          bool VInt4 = false>
 __device__ __forceinline__ void causal_prompt_wmma_stage_vt(
     __nv_bfloat16* vt, const __half* __restrict__ cache_v,
     const __half* __restrict__ cache_v_scale, int kv_head, int k0,
@@ -197,7 +198,7 @@ __device__ __forceinline__ void causal_prompt_wmma_stage_vt(
                     vt[causal_prompt_wmma_vt(d + i, key_l)] = __float2bfloat16_rn(0.0f);
                 }
             }
-        } else if constexpr (KInt4) {
+        } else if constexpr (KInt4 || VInt4) {
             // RotatedInt4KeyInt4ValueE8 V plane: packed signed int4 + G32 scales.
             // 8 values = 4 code bytes; byte (d+i)>>1 holds dim (d+i) in the low nibble
             // when even, high when odd. Dequant to the bf16 Vt tile (this storage rides
@@ -319,7 +320,7 @@ __device__ __forceinline__ void causal_prompt_wmma_stage_vt(
 // causal_attention_prompt_bf16_kernel; the contraction engine is the gfx12 hardware
 // WMMA with zero-shuffle fragments.
 template <typename Geometry, typename Metadata, bool KFp16 = false, bool KQ4 = false,
-          bool KInt8 = false, bool KInt4 = false, bool KInt8Bf16 = false>
+          bool KInt8 = false, bool KInt4 = false, bool KInt8Bf16 = false, bool VInt4 = false>
 __launch_bounds__(kCausalPromptThreads, 1) __global__
     void causal_attention_prompt_bf16_wmma_kernel(
         const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ cache_k,
@@ -490,7 +491,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
             }
             __syncthreads();
         } else {
-            causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4>(
+            causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4, VInt4>(
                 vt, cache_v, cache_v_scale, kv_head, k0, max_query_abs, physical_page, tid,
                 Threads);
             __syncthreads();
@@ -715,7 +716,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
         // ---- KInt4: QK is done with the K tile, stage V over it for PV -------------
         if constexpr (KInt4) {
             __syncthreads();
-            causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4>(
+            causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4, VInt4>(
                 vt, cache_v, cache_v_scale, kv_head, k0, max_query_abs, physical_page, tid,
                 Threads);
             __syncthreads();

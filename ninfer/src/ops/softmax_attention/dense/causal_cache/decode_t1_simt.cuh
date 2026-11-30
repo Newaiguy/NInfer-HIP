@@ -59,7 +59,8 @@ __device__ __forceinline__ const __half* simt_v_ptr(const __half* cache_v,
 } // namespace decode_t1_simt_detail
 
 template <typename Geometry, typename CacheInput, bool KFp16, bool KQ4, bool KFp8 = false,
-          bool KInt4E8 = false, int QRows = decode_t1_simt_detail::kSimtQRows>
+          bool KInt4E8 = false, int QRows = decode_t1_simt_detail::kSimtQRows,
+          bool KInt8Key = false>
 // minBlocksPerMultiprocessor: the 6-row variant needs ~144 float accumulators/thread, so
     // asking for 1 block/SM lets the compiler spend up to 256 registers and pin occupancy at
     // 12.5%. The 2-row variant needs ~48, so request 4 blocks/SM (<=64 regs/thread) to reach
@@ -298,6 +299,56 @@ __global__ void causal_decode_t1_simt_partial_kernel(
                                                                       page_off)] = vq.scale;
                 }
             }
+        } else if constexpr (KInt8Key) {
+            // rk8v4 fresh-row append: same staging as rk4v4-e8, but K lands in the EXPANDED INT8
+            // plane so the decode loop can read it with one 8-byte load. V keeps the packed int4
+            // plane and is not rotated.
+            const int lane0 = static_cast<int>(threadIdx.x) & 31;
+            if (threadIdx.x < 32) {
+                float k_values[8];
+                float v_values[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int dim = lane0 + 32 * u;
+                    k_values[u]   = __bfloat162float(input.k[
+                        kv_cache_int8_quant_src_index<Geometry>(kv_head, dim, token_base)]);
+                    v_values[u]   = __bfloat162float(input.v[
+                        kv_cache_int8_quant_src_index<Geometry>(kv_head, dim, token_base)]);
+                }
+                normalized_hadamard_d256_inplace(k_values, lane0);
+#pragma unroll
+                for (int group = 0; group < kKVCacheInt8Groups; ++group) {
+                    kv_cache_i8_family_store_key_group<Geometry, KvKeyCoding::Int8>(
+                        reinterpret_cast<std::int8_t*>(cache_k), cache_k_scale, physical_page,
+                        kv_head, group, page_off, lane0, k_values[2 * group],
+                        k_values[2 * group + 1]);
+                    const float v0       = v_values[2 * group];
+                    const float v1       = v_values[2 * group + 1];
+                    const float v_abs_lo = warp_max(fabsf(v0), 0xffffffffu);
+                    const float v_abs_hi = warp_max(fabsf(v1), 0xffffffffu);
+                    const auto v_quant    = kv_cache_int4_quant_params(v_abs_lo);
+                    const auto v_quant_hi = kv_cache_int4_quant_params(v_abs_hi);
+                    const std::int8_t c0  = kv_cache_int4_quant_code(v0, v_quant.inverse_scale);
+                    const std::int8_t c1  = kv_cache_int4_quant_code(v1, v_quant_hi.inverse_scale);
+                    const int partner0    = __shfl_xor_sync(0xffffffffu, static_cast<int>(c0), 1);
+                    const int partner1    = __shfl_xor_sync(0xffffffffu, static_cast<int>(c1), 1);
+                    if ((lane0 & 1) == 0) {
+                        auto* packed_v = reinterpret_cast<std::uint8_t*>(cache_v);
+                        const std::int64_t packed_base = kv_cache_int4_value_code_index<Geometry>(
+                            physical_page, kv_head, group * (kKVCacheInt8Group / 2), page_off);
+                        packed_v[packed_base + (lane0 >> 1)] =
+                            kv_cache_int4_pack(c0, static_cast<std::int8_t>(partner0));
+                        packed_v[packed_base + (lane0 >> 1) + 16] =
+                            kv_cache_int4_pack(c1, static_cast<std::int8_t>(partner1));
+                    }
+                    if (lane0 == 0) {
+                        cache_v_scale[kv_cache_int4_value_scale_index<Geometry>(
+                            physical_page, kv_head, 2 * group, page_off)] = v_quant.scale;
+                        cache_v_scale[kv_cache_int4_value_scale_index<Geometry>(
+                            physical_page, kv_head, 2 * group + 1, page_off)] = v_quant_hi.scale;
+                    }
+                }
+            }
         } else if constexpr (KInt4E8) {
             // rk4v4-e8 fresh-row append: warp 0's lanes own dims lane+32*u (stride-32),
             // K rotated then stored via the packed E8/int4 key codec, V packed int4 (not
@@ -403,7 +454,7 @@ __global__ void causal_decode_t1_simt_partial_kernel(
     // lane (8L+j)%32 = 8*(L%4)+j, at register index (8L+j)/32 = L/4. 64 shuffles per q row,
     // executed ONCE per launch - negligible next to one pass over a 96K-key window.
     float q_rotc[QR][8];
-    if constexpr (KInt4E8) {
+    if constexpr (KInt4E8 || KInt8Key) {
         // Rotate through shared memory instead of a register transpose: a shuffle transpose
         // needs q_rot and q_rotc live at the same time (2*QR*8 = 96 floats) and this kernel
         // already sits on the VGPR ceiling, so it spilled and the key loop ran ~15-25% slower.
@@ -427,6 +478,46 @@ __global__ void causal_decode_t1_simt_partial_kernel(
 #pragma unroll
             for (int j = 0; j < 8; ++j) q_rotc[r][j] = q_rot_s[lane * 8 + j];
             __syncthreads();
+        }
+    }
+    std::uint32_t qi8[QR][2];
+    std::uint32_t qu[QR][2];
+    int qb[QR];
+    float qsc[QR];
+    if constexpr (KInt8Key) {
+        // rk8v4: the key loop uses two signed dot4 instructions per q row, so the lane's eight
+        // rotated q dims are packed to int8 with one scale per row. The dequant is exact to the
+        // quantized values by construction.
+        const auto pack4 = [](float a, float b, float c, float d, float inv) {
+            const auto cvt = [&](float x) {
+                int q = __float2int_rn(x * inv);
+                q     = max(-127, min(127, q));
+                return static_cast<std::uint32_t>(static_cast<std::uint8_t>(q));
+            };
+            return cvt(a) | (cvt(b) << 8) | (cvt(c) << 16) | (cvt(d) << 24);
+        };
+#pragma unroll
+        for (int r = 0; r < QR; ++r) {
+            float amax = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(q_rotc[r][j]));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qsc[r]          = amax > 0.0f ? amax / 127.0f : 0.0f;
+            qi8[r][0] = pack4(q_rotc[r][0], q_rotc[r][1], q_rotc[r][2], q_rotc[r][3], inv);
+            qi8[r][1] = pack4(q_rotc[r][4], q_rotc[r][5], q_rotc[r][6], q_rotc[r][7], inv);
+            // gfx1201's v_dot4_i32_iu8 measures as u8 x u8 here, so both operands are biased
+            // by 0x80: dot(k+128, q+128) = sum(kq) + 128*sum(k) + 128*sum(q) + 131072*n.
+            // sum(q) is constant per row, so the correction folds into one integer per row.
+            const auto s8 = [](std::uint32_t w, int j) {
+                return static_cast<int>(static_cast<std::int8_t>(static_cast<std::uint8_t>(
+                    (w >> (8 * j)) & 0xffu)));
+            };
+            const int qsum =
+                s8(qi8[r][0], 0) + s8(qi8[r][0], 1) + s8(qi8[r][0], 2) + s8(qi8[r][0], 3) +
+                s8(qi8[r][1], 0) + s8(qi8[r][1], 1) + s8(qi8[r][1], 2) + s8(qi8[r][1], 3);
+            qb[r]  = -128 * qsum;
+            qu[r][0] = qi8[r][0] ^ 0x80808080u;
+            qu[r][1] = qi8[r][1] ^ 0x80808080u;
         }
     }
 
@@ -459,10 +550,105 @@ __global__ void causal_decode_t1_simt_partial_kernel(
         for (int j = 0; j < 8; ++j) o[r][j] = 0.0f;
 
     const int d0 = lane * 8;
+    // gfx1201's v_dot4_i32_iu8 measures as u8 x u8, so rk8v4 biases both operands by 0x80 and
+    // corrects the cross terms with one integer per key plus one per q row (see the q block).
+    const auto dot4u8 = [](std::uint32_t a, std::uint32_t b, int c) {
+        int d;
+        __asm__ volatile("v_dot4_i32_iu8 %0, %1, %2, %3" : "=v"(d) : "v"(a), "v"(b), "v"(c));
+        return d;
+    };
     // WITNESS (temporary debug): per-thread checksums so a PDBG A/B pair can tell whether the
     // V/K bytes actually read, the softmax weights, and the final write-back all match.
     float w_vsum = 0.0f, w_ksum = 0.0f, w_psum = 0.0f, w_pgs = 0.0f;
-    if constexpr (KInt4E8) {
+    if constexpr (KInt8Key) {
+        // rk8v4: K is stored EXPANDED as signed int8, so one lane's eight dims are a single
+        // 8-byte load and the score per q row is two signed dot4 instructions instead of eight
+        // nibble unpacks plus eight FMAs. V keeps the packed int4 plane and its decode.
+        const auto k_codes_g = reinterpret_cast<const std::uint8_t*>(cache_k);
+        const auto v_codes_g = reinterpret_cast<const std::uint8_t*>(cache_v);
+        constexpr int Unroll = 4;
+        for (int kb = split_start + warp; kb < split_end; kb += Warps * Unroll) {
+            uint2 kw8[Unroll];
+            std::uint32_t vw[Unroll];
+            float ks[Unroll], vs[Unroll];
+#pragma unroll
+            for (int i = 0; i < Unroll; ++i) {
+                const int kk = kb + i * Warps;
+                if (kk < split_end) {
+                    const int page = block_table[kk >> kPagedKVPageShift];
+                    const int page_off = kk & kPagedKVPageMask;
+                    const std::int64_t koff = kv_cache_int8_quant_code_index<Geometry>(
+                        page, kv_head, lane * 8, page_off);
+                    const std::int64_t voff = kv_cache_int4_value_code_index<Geometry>(
+                        page, kv_head, lane * 4, page_off);
+                    __builtin_memcpy(&kw8[i], k_codes_g + koff, 8);
+                    vw[i] = *reinterpret_cast<const std::uint32_t*>(v_codes_g + voff);
+                    ks[i] = __half2float(cache_k_scale[kv_cache_int8_quant_scale_index<Geometry>(
+                        page, kv_head, (lane * 8) >> 6, page_off)]);
+                    vs[i] = __half2float(cache_v_scale[kv_cache_int4_value_scale_index<Geometry>(
+                        page, kv_head, (lane * 8) >> 5, page_off)]);
+                } else {
+                    kw8[i] = make_uint2(0u, 0u);
+                    vw[i]  = 0u;
+                    ks[i]  = 0.0f;
+                    vs[i]  = 0.0f;
+                }
+            }
+            {
+                const std::uint32_t orw = kw8[0].x | kw8[1].x | kw8[2].x | kw8[3].x | kw8[0].y |
+                                          kw8[1].y | kw8[2].y | kw8[3].y | vw[0] | vw[1] | vw[2] |
+                                          vw[3];
+                const float ors =
+                    ks[0] + ks[1] + ks[2] + ks[3] + vs[0] + vs[1] + vs[2] + vs[3];
+                if (orw == 0xffffffffu && ors == 1.2345e30f) { m[0] += 0.0f; }
+            }
+
+#pragma unroll
+            for (int i = 0; i < Unroll; ++i) {
+                const int key = kb + i * Warps;
+                if (key >= split_end) { continue; }
+                float s[QR];
+                const std::uint32_t kxb = kw8[i].x ^ 0x80808080u;
+                const std::uint32_t kyb = kw8[i].y ^ 0x80808080u;
+                int ksum = dot4u8(kxb, 0x01010101u, 0);
+                ksum     = dot4u8(kyb, 0x01010101u, ksum);
+                const int kcorr = -128 * ksum;
+#pragma unroll
+                for (int r = 0; r < QR; ++r) {
+                    int acc = dot4u8(kxb, qu[r][0], 0);
+                    acc     = dot4u8(kyb, qu[r][1], acc);
+                    s[r]    = static_cast<float>(acc + kcorr + qb[r]) * (ks[i] * qsc[r]);
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+                    for (int r = 0; r < QR; ++r) s[r] += __shfl_xor_sync(0xffffffffu, s[r], off);
+                float p[QR], alpha[QR];
+#pragma unroll
+                for (int r = 0; r < QR; ++r) {
+                    const float sm    = s[r] * scale;
+                    const float m_new = fmaxf(m[r], sm);
+                    alpha[r] = (m[r] == -CUDART_INF_F) ? 0.0f : __expf(m[r] - m_new);
+                    const float pr = __expf(sm - m_new);
+                    l[r]           = l[r] * alpha[r] + pr;
+                    m[r]           = m_new;
+                    p[r]           = pr;
+                }
+                float fv_v[8];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int nib = static_cast<int>((vw[i] >> (4 * u)) & 0x0fu);
+                    fv_v[u]       = static_cast<float>((nib ^ 8) - 8) * vs[i];
+                }
+#pragma unroll
+                for (int r = 0; r < QR; ++r)
+#pragma unroll
+                    for (int u = 0; u < 8; ++u)
+                        o[r][u] = o[r][u] * alpha[r] + p[r] * fv_v[u];
+            }
+        }
+        (void)0;
+    } else if constexpr (KInt4E8) {
         // PERF 2026-10-30 #6: memory-level parallelism. The single-key loop issues ONE 4-byte K
         // word per lane, then stalls on it; at ~700ns DRAM latency and ~130 cycles of math per
         // key a warp cannot keep 448KB (what 640 GB/s needs) in flight. Unrolling four keys per

@@ -175,6 +175,33 @@ void causal_attention_prompt_attention_launch_for(const Tensor& q, const Tensor&
                     static_cast<const std::int32_t*>(positions.data), scale,
                     static_cast<__nv_bfloat16*>(out.data), tokens);
         }
+    } else if (cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8) {
+        // rk8v4: K plane is the Int8Group64 layout (D256-Hadamard-rotated, G64 int8 codes
+        // + FP16 scales) so the KInt8Bf16 staging/contract path is reused verbatim; the V
+        // plane is the rk4v4 packed-int4 G32 layout, staged by the VInt4 branch.
+        causal_attention_prompt_wmma_attr_kint8b<Geometry, Metadata>();
+        const dim3 attention_grid(static_cast<unsigned>(div_up(tokens, kCausalPromptBr)),
+                                  static_cast<unsigned>(Geometry::QHeads), 1u);
+        auto* k_scale = cache.k_scale_pages.data != nullptr
+                            ? static_cast<const __half*>(cache.k_scale_pages.data)
+                            : nullptr;
+        auto* v_scale = cache.v_scale_pages.data != nullptr
+                            ? static_cast<const __half*>(cache.v_scale_pages.data)
+                            : nullptr;
+        causal_attention_prompt_bf16_wmma_kernel<Geometry, Metadata, false, false, true, false,
+                                                 true, true>
+            <<<attention_grid, kCausalPromptThreads, kCausalPromptWmmaInt8SmemBytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data),
+                static_cast<const __nv_bfloat16*>(cache_k.data),
+                static_cast<const __half*>(cache_v.data), k_scale, v_scale, metadata,
+                static_cast<const std::int32_t*>(positions.data), scale,
+                static_cast<__nv_bfloat16*>(out.data), tokens);
+        cudaError_t rk8err = cudaGetLastError();
+        if (rk8err != cudaSuccess) {
+            std::fprintf(stderr, "[rk8v4-prompt-launch-fail] tokens=%d err=%s\n", tokens,
+                         cudaGetErrorString(rk8err));
+            std::fflush(stderr);
+        }
     } else {
         std::fprintf(stderr, "[wmma-fallback] q_heads=%d kv_heads=%d tokens=%d storage=%d\n",
                      Geometry::QHeads, Geometry::KVHeads, tokens, static_cast<int>(cache.storage));

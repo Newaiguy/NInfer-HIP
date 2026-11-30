@@ -490,3 +490,71 @@ barrier-ON cost -- if it drops below the staged path, the barrier was never the 
 â‡’ å¤´éƒ¨æŒ‡ä»¤åœ¨å…¨ä¸Šä¸‹æ–‡ä¸ 10K çª—å£ä¸‹è¾“å‡ºä¸€è‡´ï¼Œdecode å¿« 37.9%ï¼›å»æ‰ sink å³ä¸¢å¤±ã€‚
 
 è´Ÿå‘å¯¹ç…§ï¼ˆå£ä»¤åŸ‹åœ¨æ­£æ–‡æ­£ä¸­ ~49K å¤„ï¼Œçª—å£ 10Kï¼‰ï¼šè¾“å‡ºé€€åŒ–ä¸ºé‡å¤æ¨¡å¼ï¼ˆ16 11 220 17 11 220 ...ï¼‰ï¼Œå£ä»¤ä¸¢å¤±ã€‚è¿™æ­£æ˜¯ kvmem retrieval è¦è§£å†³çš„é—®é¢˜ï¼Œä¹Ÿæ˜¯ W3/W4 çš„ç›®æ ‡ã€‚
+
+
+## 2026-11-30 verify Í¶Ó°£ºMMQ / int8-WMMA Â·Ïß¹Ø±Õ£¨Ìõ¼ş»¯½áÂÛ£©
+
+ÊÊÓÃÌõ¼ş£¨½áÂÛÖ»ÔÚÕâĞ©Ìõ¼şÏÂ³ÉÁ¢£¬»»Ìõ¼ş±ØĞëÖØ²â£©£º
+- ·½°¸ A = ±¾²Ö¿â×ÔÑĞ GGUF vec ÄÚºË£¨`ops/linear/gguf/ggml_bridge_vec.cuh`£¬kMaxVectorColumns=8£©£»
+  ·½°¸ B = ²Ö¿âÄÚ ggml MMQ£¨`ops/linear/gguf/ggml_bridge_mmq.cuh` ¡ú `mul_mat_q<type,J,false>`£©¡£
+- Ó²¼ş gfx1201£¨RX 9070 XT£©£¬Á¿»¯ IQ3_S£¬k=5120£¬rows 256 ¶ÔÆë£¬t=3/4/5£¨verify ÁĞÊı£©£¬8K/96K ÉÏÏÂÎÄ¡£
+
+Í¬ÂÖ A/B£¨432 MB È¨ÖØ±Ü¿ª L2£ºrows=196608£¬warmup 5 + 6 ´Î event ¼ÆÊ±£©£º
+- t=3£ºmatrix 331.1 GB/s vs vector 416.3£¨vec ¿ì 1.26¡Á£©
+- t=4£º382.6 vs 487.4£¨1.27¡Á£©
+- t=5£º364.1 vs 470.0£¨1.29¡Á£©
+×¢Òâ£ºÍ¬ÄÚºË¿çÔËĞĞÍÌÍÂ¿É²î ¡À30%£¬**Ö»ÄÜĞÅÍ¬Ò»´ÎÔËĞĞÄÚµÄ±ÈÖµ**£»ÔçÇ°"Âı 45%"ÊÇ¿çÔËĞĞÊı×Ö£¬ÒÑ×÷·Ï¡£
+
+·ñÖ¤"Ğ¡ T ÁĞ tile ¿Õ×ª"¼ÙÉè£ºMMQ ÍÌÍÂËæÁĞ¿íµ¥µ÷ÏÂ½µ t=16 369.3 ¡ú 32 307.3 ¡ú 64 234.2 ¡ú 128 159.0 GB/s¡£
+t=16 Ê± J=16 ÒÑÂúÓÃÈÔÖ»ÓĞ 369 GB/s£¬¹Ê²¹ J=8 Ğ¡ tile ÎŞ·¨Ìá¸ßÉÏÏŞ¡£
+
+´úÂëÊÂÊµ£¨¸´ºËÓÃ£©£º`common.cuh:356` amd_wmma_available ¶Ô RDNA4 ·µ»Ø true£»`mmq.cuh:239` ×ß rdna4 ·ÖÖ§£»
+`mmq-config-rdna4.cuh:222-229` IQ3_S ×îĞ¡ J=16£»`ggml_bridge_internal.cuh:37` kMatrixColumnTiles={16,32,64,128}£»
+`ggml_bridge_mmq.cuh:119/124` µÄ geometry Ğ£ÑéÒªÇó k%256==0 && rows%128==0¡£Ä£°å bool ÊÇ fallback£¬²»ÊÇ wmma ¿ª¹Ø¡£
+
+Íâ²¿»»Ëã£ºllama PR #32224 µÄ 1.32¡Á£¨114¡ú86 ms£©ÊÇÏà¶ÔÆä×ÔÉí prefill Ê½ MMQ£»ÎÒÃÇµÄ vec ÒÑ±ÈÎÒÃÇµÄ MMQ ¿ì 1.27¡Á£¬
+¹ÊÕûÌåÒÆÖ² few-row MMQ Ô¤ÆÚ¡Ö´òÆ½£¬¶ø²»ÊÇ +32%¡£PR #17156 ÄÇÀà RDNA4 WMMA Ö§³ÖÔÚ±¾Ê÷ÒÑ´æÔÚ¡£
+
+Ê£ÓàÉÏÏŞ£¨ÖØÒª£©£ºT=4 Ê±È«Ä£ĞÍ¶Á 11.755 GB / 36.6 ms = 321 GB/s£¨·åÖµ 574 µÄ 56%£©£»vec ÄÚºË±¾Éí t=4 ÒÑ´ï 487£¨85% ·åÖµ£©¡£
+? Í¶Ó°¶Î×î¶àÔÙ¿Ù ~15%£¨Ô¼ 2¨C3 ms/ÂÖ£¬¡Ü7% ÂÖÊ±£©£¬³ı·Ç¼õÉÙ¶Á×Ö½Ú£¨»»¸üµÍ±ÈÌØÎ»¿í£½²úÆ·¾ö²ß£©¡£
+
+ºóĞø·½Ïò£º96K ×¢ÒâÁ¦£¨[prof-decode] attn 42.7 / mlp 23.5 / gdn 13.6 ms£¬attn Õ¼ 54%£»KV Á÷Á¿µØ°åÔ¼ 1.8 ms£¬Êµ²â³¬ 24¡Á£©¡£
+
+## 2026-11-30 96K decode£º×¢ÒâÁ¦ key Ñ­»·ÊÇ"·¢ÉäÍÌÍÂÊÜÏŞ"£¬unroll/½»Ö¯/·Ö¿éÈıÌõÂ·È«²¿¹Ø±Õ
+
+Ìõ¼ş£ºgfx1201 / GSQ IQ3_S 15.0GB / --kv rk4v4-e8 / --no-think --spec mtp --draft-tokens 2 / 96K ÈÎÎñ tasks_rk_96k.txt(prompt 94895) / »ùÏß¶ş½øÖÆ build/infer_mini_mmq7.exe¡£
+
+Ò»¡¢»ùÏß·Ö½â£¨NINFER_PROFILE_MIXER=1£»NINFER_SKIP_ATTN_SIMT=1£©£º96K Ã¿²½ attn 42.7 ms£¨ÆäÖĞ key Ñ­»· 36.6 = 86%£¬Í¶Ó°+¹éÔ¼ 6.1£©¡¢gdn 13.4¡¢mlp 23.4£»¸É¾» decode 27.88 t/s£¨´ø profile Í¬²½ 24.46£©£»12 ¸ö ID ÎÈ¶¨¡£
+¶ş¡¢ÈıÌõ¼ÙÉèÈ«²¿±»Êµ²â·ñÖ¤£¨token ¾ùÖğÎ»Ò»ÖÂ£©£º
+  1) Ìá¸ß KV ·Ö¿é²¢ĞĞ¶È£ºsplits Ö»ÄÜÏÂµ÷£¨launch_splits=min(override,splits)£¬decode_t1_wmma_launch.cu:99-104£©£»ÉÏµ÷±» causal_small_t_default_splits µÄ 480 keys/split£¨>16K µµ£©Óë SmallTMaximumSplits=256 ¼Ğ×¡£¬96K ÒÑÊÇ 198¡£NINFER_SIMT_SPLITS=8 µ¥ CTA ´® 12K key ´¥·¢ Windows TDR 2s£¨hipErrorLaunchFailure + ºÚÆÁÉÁ£©? ÏÂµ÷²»¿ÉÓÃ¡£
+  2) 4-key ½»Ö¯£¨4 ¸ö key µÄ dot Óë 5 ²½ shfl_xor ¹éÔ¼½»´í£¬decode_t1_simt.cuh:514-625 µÄ if(kb+3*Warps<split_end) ¿ìÂ·£©£º96K 26.82 vs »ùÏß 27.88£¨-3.8%£©£¬8K 57.75 vs 58.01£¨-0.4%£©? ÎŞÊÕÒæÂÔÍË£¬ÒÑ»ØÍË£¨Ô´Âë»Ö¸´ .bak_unroll4_1130£¬820 ĞĞ£»»ØÍËºó exe build/infer_mini_il4.exe 202717184 B SHA256 2E4407FAFD071D24C76BBB0F08CFE025122091931F567148AE92A7EBD440F06F£¬8K decode 59.30£¬token Óë²ÎÕÕÒ»ÖÂ£©¡£
+  3) Unroll 4¡ú8£º96K attn 54.4£¨+27%£©¡¢decode 21.54 ? VGPR Òç³ö£¬ÒÑ»ØÍË¡£
+Èı¡¢¾ö¶¨ĞÔ»úÖÆ£ºÃ¿ key Ã¿ lane Ô¼ 110 ÌõÖ¸Áî£¨8 nibble ½âÂë ~32¡¢dot 8 FMA¡¢5*QR shfl 10¡¢softmax ~8¡¢V ½âÂë ~32¡¢o ¸üĞÂ 16£©¡£Ã¿²ã key-visit = window*q_heads/2 = 94895*12 = 1.139M£»64 ²ã/²½ ? 8.0G warp Ö¸Áî/²½£»gfx12 ·¢ÉäÂÊ 32 CU*4*1.76GHz=225G/s ? 35.6 ms£¬Êµ²â key Ñ­»· 36.6 ms = 97% ·¢ÉäÀûÓÃÂÊ¡£¹Ê unroll ²»Ôö ILP¡¢½»Ö¯²»¼õÒÀÀµ¡¢¼Ó²¢ĞĞ²»ÔöÍÌÍÂ£¬È«²¿³ÉÁ¢¡£
+ËÄ¡¢Î¨Ò»Ê£Óà¸Ü¸Ë£º¼õÉÙÃ¿ key Ö¸ÁîÊı£¨¶ø·ÇÅÅ²¼£©¡£·½Ïò=°ÑĞı×ªºóµÄ q Ã¿ 64 ×éÁ¿»¯³É int8£¬ÓÃ dp4a/V_DOT4 ×ö 8 Î¬µã»ı£¨8*½âÂë+FMA ¡ú 2 Ìõ£©£¬V ²àÍ¬Ñù packed ½âÂë£»´ú¼ÛÊÇ q Á¿»¯ÒıÈë ~1/256 Ïà¶ÔÎó²î£¬token ÊÇ·ñÈÔÖğÎ»Ò»ÖÂ±ØĞëÏÈ²â¡£¹¤×÷Á¿¡ÖÒ»´ÎĞ¡ÄÚºËÖØĞ´¡£
+Îå¡¢ÆäËü´æµµ£ºNINFER_SIMT_GROUP=1£¨6 ĞĞ¹²Ïí£©96K attn 51.8£¨+21%£©¡¢decode 21.94 ? few-query ¹²ÏíÔÚ 96K ¸ü²î£»attn-prof ºêÖ»ÔÚ WMMA ·ÖÖ§£¨decode_t1_wmma_launch.cu:482-495£©£¬SIMT Â·¾¶ :414 ÌáÇ° return£¬-DNINFER_ATTN_PROFILE ÎŞĞ§£»Windows GPU Engine ¼ÆÊıÆ÷¶Á²»µ½ AMD HIP ¼ÆËãÕ¼ÓÃ£¬±ğÓÃËüÅĞ¶Ï"ÏÔ¿¨Ã»¶¯"¡£
+
+## 2026-11-30 rk8v4£¨K int8 G64 + V int4 + q int8 sd4£©£º8K ÕıÈ·£¬decode +78%
+
+ÓÃ»§ m04960¡¸A ¼ÌĞø¡¹£ºÅú×¼·ÅÆúÓë rk4v4 ÖğÎ»Ò»ÖÂ£¬»» 96K decode ÌáËÙ¡£
+
+´æ´¢£ºKvCacheStorage::RotatedInt8KeyInt4ValueE8£¨--kv rk8v4£©¡£K {I8,256,FP16,4}£¨G64 int8 Âë + FP16 scale£¬Óë Int8Group64 µÄ K ÃæÍ¬¹¹£©£¬V {U8,128,FP16,8}£¨= rk4v4 packed int4 G32£©¡£src/core/paged_kv_storage.h:105-113¡£
+
+dot4 ÓïÒå£¨build/_dot4_sem.cpp Êµ²â£©£ºgfx1201 µÄ v_dot4_i32_iu8 ÊÇ u8 x u8£»K/Q ¶¼ XOR 0x80£º
+A=dot(k+128,q+128), B=dot(k+128,ones), qb[r]=-128*sum(q), sum(k*q)=A-128B+qb¡£
+´úÂë decode_t1_simt.cuh:483-522 + ¿ìÂ·£»__builtin_amdgcn_sdot4 ²»¿ÉÓÃ£¨Ğè dot1-insts£©£¬¸ÄÄÚÁª»ã±à¡£
+
+Â·ÓÉ£¨¾ö¶¨ĞÔ bug£©£º1) rk8v4 Î´½ø T=1 decode °×Ãûµ¥£¬½âÂëÍËµ½ small_t£»2) width>8£¨verify 9 ÁĞ/Ô¤Ìî£©Âäµ½ prompt.cu µÄ¹²Ïí int4 WMMA ÄÚºË£¬°´ nibble ¶Á K£¬Êä³ö "!!!!!!!!"¡£
+ĞŞ·¨£ºcausal_softmax_attention.cpp °Ñ rk8v4 ¼ÓÈë T=1 °×Ãûµ¥£¨:672£©£»width>8 Ä¬ÈÏ ChunkedSmallT£»prompt Ë«°ûÌ¥Ö»ÔÚ NINFER_RK8V4_PROMPT=1 Ê±ÆôÓÃ¡£
+
+Êµ²â£¨build/infer_mini_rk8v4b.exe£¬NINFER_DECODE_GRAPH=0£©£º
+- ¶Ì prompt "Say hi"£ºrk8v4 Óë rk4v4 ÎÄ±¾ÍêÈ«Ò»ÖÂ "Hello! How can I help you today"¡£
+- 8K£¨tasks_8000tok.txt --ctx 16384 --max-new 48 --spec mtp --draft-tokens 2£©£ºrk8v4 prefill 116.337 / decode 60.6685£¨gen 47£©£¬ÎÄ±¾Á¬¹á£»²ÎÕÕ rk4v4_ref_r1.log 935.614 / 34.0713£¨gen 39£©¡£ÎÄ±¾²»Í¬Êô A ·½°¸Ô¤ÆÚ¡£
+- Ô¤Ìî´ú¼Û£ºrk8v4 width>8 ×ß chunked small_t£¬8K Ğè 69 s£¨116 t/s£©£¬96K ¹ÀËãÔ¼ 2.7 h£¨O(n^2)£©-> 96K decode ´ı²â¡£
+
+Î´Íê³É / ÏÂÒ»²½£º
+1) int8K+int4V WMMA prompt Ë«°ûÌ¥£¨prompt_bf16_wmma.cuh ĞÂÔö VInt4 ±êÖ¾ + prompt.cu rk8v4 ·ÖÖ§£¬build/_build_rk8v4_prompt.py£©ÒÑ±àÒë½ø infer_mini_rk8v4c.exe£¬µ«Êä³ö´íÎó£¨"The input appears"£¬prefill 26.9£©-> ÄÚºËÈÔ²»¶Ô£¬Ã÷Ììµ÷¡£
+2) 32K rk8v4 ±ÀÀ££ºprefill Ç° text.cpp:101 cudaMemcpyAsync ±¨ hipErrorLaunchFailure£¬exit 0xC0000409£»8K Õı³£¡£´ı¶ş·Ö£¨rk4v4 32K ¶ÔÕÕ / PROMPT=1 / ÎŞ spec / 16K-24K ãĞÖµ£©¡£
+3) Ë«°ûÌ¥ĞŞºÃºó²â 96K decode£¬Ä¿±ê >=35 t/s¡£
+
+¹¹½¨¿Ó£ºfull_rebuild µÄ .cpp ³ÉÔ±ÃûÊÇ "<rel>.cpp.obj"£¨²»ÊÇ .o£©£»°´ .o ´ò¿â»á²ĞÁô¾É³ÉÔ±ÇÒ±»Á´½ÓÆ÷ÓÅÏÈÑ¡ÖĞ£¬¸Ä¶¯²»ÉúĞ§£¨Ôø±¨ unsupported paged KV-cache storage geometry£©¡£
+½»½Ó£ºD:/ninfer-hip-migrate/HANDOFF_20261130_rk8v4.md¡£

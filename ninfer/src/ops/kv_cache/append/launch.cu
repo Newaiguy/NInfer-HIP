@@ -87,38 +87,47 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8) {
-        // rk4v4-e8: rotated K snapped to E8 and packed int4 (KvKeyCoding::Int4E8), packed
-        // int4 value plane. Same launch shapes as the INT8 family.
+    if (cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 ||
+        cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8) {
+        // rk4v4-e8 / rk8v4: rotated K, packed int4 value plane, same launch shapes as the INT8
+        // family. The key coding differs (E8-snapped int4 vs expanded int8), so dispatch it.
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
-        if (tokens >= 128 && Geometry::KVHeads == 2) {
-            constexpr int TokensPerTile = 8;
-            const int max_tiles         = div_up(tokens + TokensPerTile - 1, TokensPerTile);
-            const dim3 fill_grid(static_cast<unsigned>(max_tiles),
-                                 static_cast<unsigned>(Geometry::KVHeads));
-            kv_cache_append_full_i8v_page_kernel<Geometry, Metadata, true, KvKeyCoding::Int4E8>
-                <<<fill_grid, kBlock, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(k.data),
-                    static_cast<const __nv_bfloat16*>(v.data),
-                    static_cast<const std::int32_t*>(positions.data), metadata,
-                    static_cast<std::int8_t*>(cache_k.data),
-                    static_cast<std::int8_t*>(cache_v.data),
-                    static_cast<__half*>(cache_k_scale.data),
-                    static_cast<__half*>(cache_v_scale.data), tokens);
+        const auto issue_fill = [&]<KvKeyCoding Keys>() {
+            if (tokens >= 128 && Geometry::KVHeads == 2) {
+                constexpr int TokensPerTile = 8;
+                const int max_tiles         = div_up(tokens + TokensPerTile - 1, TokensPerTile);
+                const dim3 fill_grid(static_cast<unsigned>(max_tiles),
+                                     static_cast<unsigned>(Geometry::KVHeads));
+                kv_cache_append_full_i8v_page_kernel<Geometry, Metadata, true, Keys>
+                    <<<fill_grid, kBlock, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(k.data),
+                        static_cast<const __nv_bfloat16*>(v.data),
+                        static_cast<const std::int32_t*>(positions.data), metadata,
+                        static_cast<std::int8_t*>(cache_k.data),
+                        static_cast<std::int8_t*>(cache_v.data),
+                        static_cast<__half*>(cache_k_scale.data),
+                        static_cast<__half*>(cache_v_scale.data), tokens);
+            } else {
+                constexpr int FillWarps       = kBlock / 32;
+                const std::int64_t fill_units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
+                const int fill_grid =
+                    static_cast<int>(div_up(fill_units, static_cast<std::int64_t>(FillWarps)));
+                kv_cache_append_full_i8v_kernel<Geometry, Metadata, true, Keys>
+                    <<<fill_grid, kBlock, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(k.data),
+                        static_cast<const __nv_bfloat16*>(v.data),
+                        static_cast<const std::int32_t*>(positions.data), metadata,
+                        static_cast<std::int8_t*>(cache_k.data),
+                        static_cast<std::int8_t*>(cache_v.data),
+                        static_cast<__half*>(cache_k_scale.data),
+                        static_cast<__half*>(cache_v_scale.data), tokens);
+            }
+        };
+        if (cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8) {
+            issue_fill.template operator()<KvKeyCoding::Int8>();
         } else {
-            constexpr int FillWarps       = kBlock / 32;
-            const std::int64_t fill_units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
-            const int fill_grid =
-                static_cast<int>(div_up(fill_units, static_cast<std::int64_t>(FillWarps)));
-            kv_cache_append_full_i8v_kernel<Geometry, Metadata, true, KvKeyCoding::Int4E8>
-                <<<fill_grid, kBlock, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(k.data),
-                    static_cast<const __nv_bfloat16*>(v.data),
-                    static_cast<const std::int32_t*>(positions.data), metadata,
-                    static_cast<std::int8_t*>(cache_k.data), static_cast<std::int8_t*>(cache_v.data),
-                    static_cast<__half*>(cache_k_scale.data), static_cast<__half*>(cache_v_scale.data),
-                    tokens);
+            issue_fill.template operator()<KvKeyCoding::Int4E8>();
         }
         CUDA_CHECK(cudaGetLastError());
         return;

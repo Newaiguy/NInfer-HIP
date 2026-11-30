@@ -102,6 +102,16 @@ struct PagedKVStorageLayout {
                     {DType::U8, 128, DType::FP16, 8}};
         }
         break;
+    case KvCacheStorage::RotatedInt8KeyInt4ValueE8:
+        // rk8v4: expanded signed int8 keys (256B, G64 FP16 scales) over the packed int4
+        // value plane (128B, G32 FP16 scales).
+        if (head_dim == kD256KVCacheHeadDim) {
+            return {storage,
+                    head_dim,
+                    {DType::I8, 256, DType::FP16, 4},
+                    {DType::U8, 128, DType::FP16, 8}};
+        }
+        break;
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
         // rk4v4-e8: rotated keys as packed signed int4 (128B = 2 codes/byte), G64 FP16
         // scales (4); value plane is the packed int4 rk8v4 layout with G32 FP16 scales (8).

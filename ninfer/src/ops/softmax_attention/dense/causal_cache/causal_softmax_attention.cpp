@@ -427,6 +427,21 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
             case KvCacheStorage::Fp8KeyNvfp4Value:
                 prompt_limit = width <= 4 ? 0 : width <= 8 ? 128 : 320;
                 break;
+            case KvCacheStorage::RotatedInt8KeyInt4ValueE8:
+                // rk8v4: no WMMA prompt twin yet, so prefill walks the chunked small-T int8
+                // reader (Int8 key coding + packed int4 values).
+                prompt_limit = 0;
+                // AMD port (gfx1201): the shared int4 WMMA prompt kernel reads K as packed
+                // nibbles, which is wrong for the expanded int8 key codes, so widths > 8 stay
+                // on chunked small-T (the tested path). prompt.cu now carries an
+                // int8-K/int4-V WMMA twin (KInt8Bf16 + VInt4); enable it per-run with
+                // NINFER_RK8V4_PROMPT=1 to A/B the O(n) prefill.
+                static const bool rk8v4_prompt = [] {
+                    const char* e = std::getenv("NINFER_RK8V4_PROMPT");
+                    return e != nullptr && e[0] == '1';
+                }();
+                if (width > 8 && !rk8v4_prompt) { return CausalAttentionRoute::ChunkedSmallT; }
+                break;
             case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
                 // AMD port (gfx1201): prompt.cu now carries a RotatedInt4KeyInt4ValueE8
                 // branch (packed-nibble K/V decode, rotated-Q int8 staging, bf16 mma), so
@@ -474,7 +489,11 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
         const char* e = std::getenv("NINFER_INT4_PROMPT_WMMA");
         return e == nullptr || e[0] != '0';
     }();
-    if (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Fp16 ||
+    static const bool bf16_chunk_probe = [] {
+        const char* e = std::getenv("NINFER_ATTN_BF16_CHUNK_PROBE");
+        return e != nullptr && e[0] == '1';
+    }();
+    if ((storage == KvCacheStorage::BFloat16 && !bf16_chunk_probe) || storage == KvCacheStorage::Fp16 ||
         storage == KvCacheStorage::Q4_0 || storage == KvCacheStorage::Int8Group64 ||
         (storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 && int4_prompt_wmma_list)) {
         return CausalAttentionRoute::Prompt;
@@ -657,6 +676,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
          cache.storage == KvCacheStorage::Q4_0 ||
          cache.storage == KvCacheStorage::Fp8E4M3Row256 ||
          cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 ||
+         cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8 ||
          cache.storage == KvCacheStorage::Int8Group64) &&
         detail::decode_t1_wmma_enabled()) {
         detail::causal_decode_t1_wmma_launch(q, k, v, positions, valid_columns, kv_table_rows,
