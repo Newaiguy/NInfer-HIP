@@ -2,6 +2,7 @@
 # Default-deny: only source, docs and small tooling scripts are tracked.
 /*
 !/.gitignore
+!/VERSION
 !/ninfer/
 !/probe_rebuilt/
 !/build/
