@@ -161,8 +161,15 @@ __device__ __forceinline__ void causal_prompt_wmma_stage_vt(
         cache_v + paged_kv_element_offset<D, Geometry::KVHeads>(physical_page, kv_head,
                                                                 k0 & kPagedKVPageMask, 0);
     for (int chunk = tid; chunk < Bc * VecPerRow; chunk += threads) {
-        const int key_l = chunk >> 5;        // / VecPerRow (32)
-        const int d     = (chunk & 31) << 3; // (chunk % 32) * 8
+        // Staging map: lane = key (not lane = 8-dim chunk). With the d-major swizzled Vt
+        // layout the old map made every lane of a warp target one bank: d advances in
+        // steps of 8, so (d*Bc) is bank-invariant and the swizzle index (d&7) is 0 for all
+        // of them => a 32-way conflict on each of the 8 scalar stores (measured: V staging
+        // 7.99 ms of a 48.7 ms 32K prefill). Key-major spreads a warp over the 8-key
+        // swizzle group (<=2-way). The per-key 4B/16B reads become row-strided, but the
+        // whole tile (<=32 KiB) stays in L2. Bit-identical output (same values written).
+        const int key_l = chunk & (Bc - 1);   // lane = key
+        const int d     = (chunk >> 6) << 3;  // key-major d block
         if constexpr (KInt8 && !VInt4) {
             // int8 G64 V: 8 code bytes + one G64 scale -> bf16 Vt tile.
             const int key = k0 + key_l;
@@ -491,9 +498,11 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
             }
             __syncthreads();
         } else {
+#if !defined(NINFER_PROBE_SKIP_PV) || defined(NINFER_PROBE_SKIP_PVMMA)
             causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4, VInt4>(
                 vt, cache_v, cache_v_scale, kv_head, k0, max_query_abs, physical_page, tid,
                 Threads);
+#endif
             __syncthreads();
         }
 
@@ -798,6 +807,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
         __syncthreads();  // Ps complete before the PV reads
 
         // ---- O += P V over the Bc keys -------------------------------------------
+#if !defined(NINFER_PROBE_SKIP_PV) && !defined(NINFER_PROBE_SKIP_PVMMA)
 #pragma unroll
         for (int pk = 0; pk < PVKs; ++pk) {
             // A = P: one LDS.128 (token-major Ps; lanes 16-31 take keys +8).
@@ -819,6 +829,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                 }
             }
         }
+#endif
         __syncthreads();  // Vt/Ps readers done before the next tile's staging
     }
 

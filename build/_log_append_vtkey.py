@@ -1,0 +1,5 @@
+import io,sys
+p='D:/ninfer-hip-migrate/OPTIMIZATION-LOG.md'
+before=len(open(p,'rb').read())
+with open(p,'ab') as f: f.write("\n\n## 2026-12-01 rk8v4 预填：V 暂存 bank 冲突（决定性，逐位无损）\n- 分段探针（编译期 NINFER_PROBE_SKIP_PV / NINFER_PROBE_SKIP_PVMMA，32K tasks_ab_32k.txt prompt=32873）：基线 674.8 t/s（48.71 ms）／去 PV mma 721.9（45.54）／去整段 PV 875.4（37.55）⇒ PV mma 3.17 ms（6.5%）、V 反量化暂存 7.99 ms（16.4%）。\n- 根因：Vt 布局 d-major、行距 Bc=64 元素；旧暂存映射 lane=8 维块使同 warp 所有 lane 的 d 都是 8 的倍数，(d*Bc) 在 bank 上恒定且 swizzle 项 (d&7)=0 ⇒ 8 次标量 STS.U16 每次 32-way bank 冲突。\n- 修法：stage_vt 映射改为 lane=key（key=chunk&(Bc-1)，d=(chunk>>6)<<3），warp 跨 8-key swizzle 组，冲突 ≤2 路；写入值不变。\n- 实测（build/infer_mini_vtkey.exe 220,382,208 B sha256 130D55722FFCF386CA1A189B7A996015FFE546423A905734F139664C0AFAED85）：8K 926.2→982.9（+6.1%）、32K 674.8→781.9（+15.9%）、94K 383.9→478.6（+24.7%）；decode 35.99/32.68/25.57 不变；8K 48/48、32K 24/24、94K 24/24 token ID 与参照逐位一致。\n- 结论条件：gfx1201 / rk8v4 / prompt_bf16_wmma.cuh stage_vt / Bc=64；若改 Bc 或 Vt 布局需重测。\n- 遗留：prompt_fp8.cuh、prompt_k8v4.cuh 的 V 暂存疑似同病未改；PV mma 现占 7.6%，int8/fp8 直算天花板约 +3.8%。\n".encode('utf-8'))
+print('LOG',before,'->',len(open(p,'rb').read()))
