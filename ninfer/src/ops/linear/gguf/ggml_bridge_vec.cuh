@@ -424,16 +424,31 @@ struct Decoder<GGML_TYPE_IQ3_S> {
         // AMD port: q0 and q1 are one contiguous 8-byte run at b+2+8u, so fetch them with a
         // single 8-byte load instead of two 4-byte ones (the 110B block is read by 8 lanes,
         // so this halves the quant-body load instructions per block).
+#if defined(NINFER_LDCS_WEIGHTS)
+        // Streaming (non-temporal) read: an IQ3_S weight block is touched once per token step,
+        // so keeping it out of the L2 working set leaves that cache to the activations/KV.
+        // MEASURED 2026-12-01 (rk8v4, MTP d2): 8K prefill 971.4 vs 984.0 control, 32K 781.5 vs
+        // 776.2, decode 55.12/55.09 and 45.46/45.44 (identical), tokens identical. No gain --
+        // the weight stream already runs at ~423 GB/s and L2 thrash is not the limiter, so this
+        // stays OFF (the define is not set by any build script).
+        const uint2 qq         = __builtin_nontemporal_load(reinterpret_cast<const uint2*>(b + 2 + 8 * u));
+#else
         std::uint2 qq;
         __builtin_memcpy(&qq, b + 2 + 8 * u, sizeof(qq));
+#endif
         const std::uint32_t q0 = qq.x;
         const std::uint32_t q1 = qq.y;
 #else
         const std::uint32_t q0 = u32_a2(b + 2 + 8 * u);
         const std::uint32_t q1 = u32_a2(b + 6 + 8 * u);
 #endif
+#if defined(NINFER_LDCS_WEIGHTS)
+        const std::uint32_t qh = b[66 + u];
+        const std::uint32_t sg = __builtin_nontemporal_load(reinterpret_cast<const unsigned*>(b + 74 + 4 * u));
+#else
         const std::uint32_t qh = b[66 + u];
         const std::uint32_t sg = u32_a2(b + 74 + 4 * u);
+#endif
         const int sc           = (b[106 + u / 2] >> (4 * (u & 1))) & 0xF;
         s.f[0]                 = half_at(b) * float(1 + 2 * sc);
 #pragma unroll

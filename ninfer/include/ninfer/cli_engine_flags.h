@@ -77,8 +77,9 @@ inline KvCacheStorage parse_kv_storage(std::string_view text) {
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "rk4v4-e8" || text == "rk4v4") { return KvCacheStorage::RotatedInt4KeyInt4ValueE8; }
+    if (text == "rk8v4") { return KvCacheStorage::RotatedInt8KeyInt4ValueE8; }
     throw std::invalid_argument("invalid --kv-dtype: " + std::string(text) +
-                                " (bf16|int8|fp8|nvfp4|k8v4|rk4v4-e8)");
+                                " (bf16|int8|fp8|nvfp4|k8v4|rk4v4-e8|rk8v4)");
 }
 
 inline ReasoningEffort parse_reasoning_effort(std::string_view text) {
@@ -167,7 +168,7 @@ inline bool apply_engine_flag(std::string_view name, const std::string& value, E
 }
 
 inline std::string_view engine_flag_usage() noexcept {
-    return "[--max-context N|--ctx N] [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk4v4-e8|--kv NAME]\n"
+    return "[--max-context N|--ctx N] [--kv-dtype bf16|int8|fp8|nvfp4|k8v4|rk4v4-e8|rk8v4|--kv NAME]\n"
            "       [--resident-tokens N] [--sink-tokens N] [--archive-mib N]\n"
            "       [--spec mtp|dflash|dflash2] [--draft-tokens N] [--kv-retrieval 0|1]\n"
            "       [--kv-recall-pages N] [--prefill-chunk N] [--device N]";

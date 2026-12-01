@@ -106,3 +106,30 @@ Readings:
   127K (18.3). d6/d7 always lose except d6 at 79K (38.1, still below d5's 45.4).
 - Therefore the middle preset is `int4 + 32K window + ctx 81920 + --draft-tokens 5` and it must
   pass the depth **explicitly**: the automatic rule (`>32768 -> 1`) would otherwise pick d1 (41.8).
+
+## Depth beyond d2 is unsafe under the window (12-arm check, 2026-11-27)
+
+Every arm ran the same corpus family with a 32K resident window + 4 GiB archive, int4 KV,
+`NINFER_KV_RETRIEVE=1`, 32 output tokens; each arm had to answer the needle. `MISS` means the
+answer was **wrong**, not merely slow.
+
+| prompt | d1 | d2 | d3 | d4 |
+|---|---|---|---|---|
+| 64K | **43.8 HIT** | 43.5 HIT | 35.6 HIT | 13.7 MISS |
+| 96K | **42.4 HIT** | 13.2 MISS | 10.6 MISS | 8.7 MISS |
+| 128K | **43.2 HIT** | 11.1 MISS | 10.9 MISS | 28.7 HIT |
+| 196K | **41.5 HIT** | 8.6 MISS | 6.6 MISS | 27.4 HIT |
+
+Readings:
+
+- **d1 is the only depth that is both fast and correct across 64K-196K** (41.5-43.8). The automatic
+  rule `>32768 -> 1` stands; do not raise it.
+- **d >= 2 is a correctness hazard under the window**: 8 of the 12 arms answered the needle wrong.
+  The verify batch of K+1 columns contending for the same sliding window is the likely cause; treat
+  a wrong answer here as the expected behaviour of that configuration, not a fluke. The four arms
+  that do answer (64K d2/d3, 128K d4, 196K d4) are all slower than d1 anyway.
+- The earlier "63K d2 43.2 beats d1 41.8" reading was noise: re-measuring the same corpus gives
+  43.5 (d2) against 43.8 (d1).
+- Consequence: the shipped presets keep d5 only where the whole prompt is resident
+  (`ctx <= 81920`) and d1 everywhere else. Raw: `build/_depth_mid2.json`; script:
+  `build/_depth_mid2.py`.
