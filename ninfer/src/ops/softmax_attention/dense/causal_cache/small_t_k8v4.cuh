@@ -56,19 +56,17 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     static_assert(PVNtPerWarp == 4 || PVNtPerWarp == 8 || PVNtPerWarp == 16);
     static_assert(QKKs == 8);
     __shared__ __align__(16) std::uint8_t q_s[Br * D];
-    __shared__ __align__(16) std::uint8_t static_arena[DynamicArena ? 16 : 7 * Bc * D / 2];
+    __shared__ __align__(16) std::uint8_t static_arena[DynamicArena ? 16 : 3 * Bc * D];
     extern __shared__ __align__(16) std::uint8_t dynamic_arena[];
     std::uint8_t* arena   = DynamicArena ? dynamic_arena : static_arena;
     float* q_scale_tmp    = reinterpret_cast<float*>(arena);
     std::uint8_t* k_fp8   = arena;
-    std::uint8_t* v_nvfp4 = arena + Bc * D;
-    __half* v_f16         = reinterpret_cast<__half*>(arena + 3 * Bc * D / 2);
+    __half* v_f16         = reinterpret_cast<__half*>(arena + Bc * D);
     __nv_bfloat16* q_b16  = reinterpret_cast<__nv_bfloat16*>(q_s);
     __nv_bfloat16* k_b16  = reinterpret_cast<__nv_bfloat16*>(k_fp8);
     __shared__ __align__(16) __half p_s[Br * PStride];
     __shared__ float alpha_s[Br];
     __shared__ __align__(16) __half k_scale_s[Bc];
-    __shared__ __align__(16) std::uint8_t v_scale_s[Bc * kKVCacheNvfp4Groups];
     __shared__ std::int32_t physical_pages_s[PageIds];
 
     const int kv_head     = static_cast<int>(blockIdx.x);
@@ -226,6 +224,7 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
                                                                    page_offset)] = quantized.scale;
             }
         }
+        __threadfence();
         __syncthreads();
     }
 
@@ -293,18 +292,13 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
 
     auto issue_kv_tile = [&](int tile_k0, int physical_page) {
         for (int key_l = tid; key_l < Bc; key_l += Threads) {
-            const int key             = tile_k0 + key_l;
-            std::uint8_t* v_scale_dst = v_scale_s + key_l * kKVCacheNvfp4Groups;
+            const int key = tile_k0 + key_l;
             if (key >= split_start && key < split_end) {
                 const std::int64_t k_scale_offset = kv_cache_fp8_scale_index<Geometry>(
                     physical_page, kv_head, key & kPagedKVPageMask);
-                const std::int64_t v_scale_offset = kv_cache_nvfp4_scale_index<Geometry>(
-                    physical_page, kv_head, 0, key & kPagedKVPageMask);
                 k_scale_s[key_l] = cache_k_scale[k_scale_offset];
-                cp_async<16>(v_scale_dst, cache_v_scale + v_scale_offset);
             } else {
                 k_scale_s[key_l] = __float2half_rn(0.0F);
-                store_vec(v_scale_dst, make_int4(0, 0, 0, 0));
             }
         }
 #pragma unroll 1
@@ -320,21 +314,6 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
                 cp_async<16, Cache::cg>(k_dst, &cache_k[code_offset]);
             } else {
                 store_vec(k_dst, make_int4(0, 0, 0, 0));
-            }
-        }
-#pragma unroll 1
-        for (int chunk = tid; chunk < Bc * (D / 32); chunk += Threads) {
-            const int key_l     = chunk / (D / 32);
-            const int dc        = chunk - key_l * (D / 32);
-            const int d         = dc * 32;
-            const int key       = tile_k0 + key_l;
-            std::uint8_t* v_dst = &v_nvfp4[key_l * (D / 2) + d / 2];
-            if (key >= split_start && key < split_end) {
-                const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
-                    physical_page, kv_head, d, key & kPagedKVPageMask);
-                cp_async<16, Cache::cg>(v_dst, &cache_v[code_offset]);
-            } else {
-                store_vec(v_dst, make_int4(0, 0, 0, 0));
             }
         }
         ninfer::ops::cp_commit();
@@ -465,19 +444,24 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
         } else {
             const int loader_tid = tid - ProducerThreads;
 #pragma unroll 1
-            for (int chunk = loader_tid; chunk < Bc * (D / 8); chunk += VLoaderThreads) {
-                const int key_l = chunk / (D / 8);
-                const int dc    = chunk - key_l * (D / 8);
-                const int d     = dc * 8;
+            for (int chunk = loader_tid; chunk < Bc * (D / 16); chunk += VLoaderThreads) {
+                const int key_l = chunk / (D / 16);
+                const int dc    = chunk - key_l * (D / 16);
+                const int d     = dc * 16;
                 const int key   = k0 + key_l;
-                __half* dst     = &v_f16[key_l * D + causal_small_t_tc_swz(key_l, d)];
+                __half* dst0   = &v_f16[key_l * D + causal_small_t_tc_swz(key_l, d)];
+                __half* dst1   = &v_f16[key_l * D + causal_small_t_tc_swz(key_l, d + 8)];
                 if (key >= split_start && key < split_end) {
-                    store_vec(dst,
-                              kv_cache_nvfp4_dequant_f16x8(
-                                  &v_nvfp4[key_l * (D / 2) + d / 2],
-                                  v_scale_s[key_l * kKVCacheNvfp4Groups + d / kKVCacheNvfp4Group]));
+                    const int v_page = physical_pages_s[(key >> kPagedKVPageShift) - first_page];
+                    const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
+                        v_page, kv_head, d, key & kPagedKVPageMask);
+                    const std::int64_t scale_offset = kv_cache_nvfp4_scale_index<Geometry>(
+                        v_page, kv_head, d / kKVCacheNvfp4Group, key & kPagedKVPageMask);
+                    kv_cache_nvfp4_dequant_store_f16x16(
+                        dst0, dst1, cache_v + code_offset, cache_v_scale[scale_offset]);
                 } else {
-                    store_vec(dst, make_int4(0, 0, 0, 0));
+                    store_vec(dst0, make_int4(0, 0, 0, 0));
+                    store_vec(dst1, make_int4(0, 0, 0, 0));
                 }
             }
         }

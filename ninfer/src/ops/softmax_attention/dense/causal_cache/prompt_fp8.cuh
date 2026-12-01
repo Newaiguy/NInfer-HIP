@@ -241,6 +241,52 @@ __global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
                 score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0F;
 
 #pragma unroll
+#if defined(NINFER_HW_WMMMA)
+            // Hardware FP8 WMMA: 16 rows x 16 keys per op (two n8 tiles), two k steps per QK tile.
+            for (int gi = 0; gi < QKNt / 2; ++gi) {
+                float acc[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[i] = 0.0F;
+#pragma unroll
+                for (int kk = 0; kk < QKKs; ++kk) {
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int ku = (kk * 32 + half * 16 + ((lane >> 4) << 3)) >> 1;
+                        const int ar = row_base + (lane & 15);
+                        const int br = col_base + gi * 16 + (lane & 15);
+                        int2 af;
+                        int2 bf;
+                        __builtin_memcpy(&af, &q_b16[ar * DB16 + causal_prompt_swz(ar, ku)], 8);
+                        __builtin_memcpy(&bf, &k_b16[br * DB16 + causal_prompt_swz(br, ku)], 8);
+                        mma_fp8_e4m3_hw(af, bf, acc);
+                        if (threadIdx.x == 0 && blockIdx.x == 0 && kk == 0 && half == 0) { printf("HWFP8LIVE\n"); }
+                    }
+                }
+                const int ka  = 2 * lid;
+                const int kb2 = ka + 8;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float v0 = __shfl_sync(FullMask, acc[i], ka);
+                    const float v1 = __shfl_sync(FullMask, acc[i], ka + 1);
+                    const float v2 = __shfl_sync(FullMask, acc[i], kb2);
+                    const float v3 = __shfl_sync(FullMask, acc[i], kb2 + 1);
+                    const float w0 = __shfl_sync(FullMask, acc[i], ka + 16);
+                    const float w1 = __shfl_sync(FullMask, acc[i], ka + 17);
+                    const float w2 = __shfl_sync(FullMask, acc[i], kb2 + 16);
+                    const float w3 = __shfl_sync(FullMask, acc[i], kb2 + 17);
+                    if (i == gid) {
+                        score[gi * 2][0]     = v0;
+                        score[gi * 2][1]     = v1;
+                        score[gi * 2][2]     = w0;
+                        score[gi * 2][3]     = w1;
+                        score[gi * 2 + 1][0] = v2;
+                        score[gi * 2 + 1][1] = v3;
+                        score[gi * 2 + 1][2] = w2;
+                        score[gi * 2 + 1][3] = w3;
+                    }
+                }
+            }
+#else
             for (int kk = 0; kk < QKKs; ++kk) {
                 const int acol = kk * 16 + a_coloff;
                 unsigned af[4];
@@ -259,6 +305,7 @@ __global__ __maxnreg__(120) void causal_attention_prompt_fp8_kernel(
                 }
             }
 #pragma unroll
+#endif
             for (int nt = 0; nt < QKNt; ++nt) {
                 const int keya = col_base + nt * 8 + 2 * lid;
                 const int keyb = keya + 1;

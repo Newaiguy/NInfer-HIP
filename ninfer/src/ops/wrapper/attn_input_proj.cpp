@@ -256,6 +256,12 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
         (void)detail::q8_attn_input_resolve_plan(
             {input_rows, 4096, 512, parent_rows, input_rows, max_tokens});
         return 0;
+    // AMD port: Bonsai 2.5 also stores the attention projections as ternary; the folded basis
+    // travels with the weights, so only the projection/rotation scratch is sized here.
+    case QType::PTQ1_0_G128:
+    case QType::PQ2_0_G128:
+    case QType::T2_G128_FP16:
+        return detail::ternary_projection_workspace_bytes(parent_rows, input_rows, max_tokens);
     case QType::Q4_G64_FP16:
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
@@ -334,6 +340,34 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
                      WorkspaceArena& workspace, cudaStream_t stream) {
+    // AMD port: one folded ternary parent carries [query/key | gate/value] halves; slice it into
+    // the two views the split-parent entry point expects and reuse that launch.
+    if (is_ternary_attn_parent(query_key_gate_value_weight.qtype)) {
+        constexpr std::int32_t kHidden = 5120;
+        constexpr std::int32_t kQRows  = 6144;
+        constexpr std::int32_t kKvRows = 1024;
+        constexpr std::int32_t kHalf   = kQRows + kKvRows;
+        const std::int32_t cols        = x.ne[1];
+        if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(q, kQRows, cols, "q");
+        require_matrix(gate, kQRows, cols, "gate");
+        require_matrix(k, kKvRows, cols, "k");
+        require_matrix(v, kKvRows, cols, "v");
+        if (query_key_gate_value_weight.n != 2 * kHalf ||
+            query_key_gate_value_weight.k != kHidden) {
+            throw std::invalid_argument(
+                "attn_input_proj: unsupported ternary single-parent shape");
+        }
+        (void)policy;
+        auto scope             = workspace.scope();
+        const Weight query_key = detail::ternary_row_view(query_key_gate_value_weight, 0, kHalf);
+        const Weight gate_val  = detail::ternary_row_view(query_key_gate_value_weight, kHalf, kHalf);
+        const Tensor activation = detail::folded_activation(x, query_key, workspace, stream);
+        launch_ternary_attn(activation, query_key, gate_val, q, gate, k, v, kQRows, kKvRows,
+                            stream);
+        return;
+    }
     dispatch_single_parent(x, query_key_gate_value_weight, q, gate, k, v, policy, &workspace,
                            stream);
 }

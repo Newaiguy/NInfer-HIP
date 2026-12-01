@@ -308,6 +308,12 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
                 launch_tc_partial_i8<Geometry, (TOKENS), MultiBatch, Masked>(                      \
                     q, input, pos, scale, cache, invocation, logical_capacity,                     \
                     implementation_window, splits, partial_acc, partial_m, partial_l, stream);     \
+            } else if (cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8) {               \
+                launch_tc_partial_i8<Geometry, (TOKENS), MultiBatch, Masked,                       \
+                                     std::remove_cvref_t<decltype(input)>, true,                  \
+                                     KvKeyCoding::Int8>(                                          \
+                    q, input, pos, scale, cache, invocation, logical_capacity,                     \
+                    implementation_window, splits, partial_acc, partial_m, partial_l, stream);     \
             } else if (cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8) {               \
                 launch_tc_partial_i8<Geometry, (TOKENS), MultiBatch, Masked,                       \
                                      std::remove_cvref_t<decltype(input)>, true,                  \
@@ -404,7 +410,8 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
             launch_profile.template operator()<Int8, true, false>();
     };
     if (cache.storage == KvCacheStorage::Int8Group64 ||
-        cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8)
+        cache.storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 ||
+        cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8)
         launch_for_storage.template operator()<true>();
     else
         launch_for_storage.template operator()<false>();

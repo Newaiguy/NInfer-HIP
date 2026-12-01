@@ -41,6 +41,14 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
             result.policy = ops::LinearPolicy::AllowA4;
             break;
         }
+        // This port's ternary GEMV only implements 16-bit activations. Artifacts that declare
+        // A8/A4 for ternary panels assume quantized-activation kernels we do not carry, so the
+        // declared policy is downgraded to the one the kernels actually implement.
+        if (exact_format.has_value() &&
+            (*exact_format == QType::PTQ1_0_G128 || *exact_format == QType::PQ2_0_G128 ||
+             *exact_format == QType::T2_G128_FP16)) {
+            result.policy = ops::LinearPolicy::A16Only;
+        }
         for (const auto& [role, binding] : use.auxiliaries) {
             // iamwavecut v3 artifacts carry a per-use hadamard_signs auxiliary (a BF16 [K]
             // sign vector bound as its own object). We consume the folded-basis signs via

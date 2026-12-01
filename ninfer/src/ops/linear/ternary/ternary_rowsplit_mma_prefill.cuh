@@ -682,9 +682,60 @@ struct PQ2RowSplitWmma2Schedule16 {
     static constexpr int kKSteps    = 8;
 };
 
-template <class Schedule>
+// PTQ1_0 under the same register-fragment contract as the PQ2 LUT path. The group is
+// 24 base-3 code bytes plus 2 high bytes instead of 32 two-bit bytes, and one lane owns
+// the eight consecutive weights [16*ki + 8*half, +8):
+//   * ki <= 4            the c=16 stage: byte m carries weight m at trit index ki, so the
+//                        eight bytes are codes[8*half .. 8*half+7].
+//   * ki 5..6            the c=8 stage: bytes codes[16..23], trit index 2*(ki-5)+half.
+//   * ki 7, half 0       the last c=8 row, weights 112..119, trit 4.
+//   * ki 7, half 1       the qh tail, weights 120..127: four 2-bit fields per byte.
+// Value is the ported ggml expression ((uint16)(uint8)(q * 3^n) * 3) >> 8 - 1, i.e.
+// {-1,0,+1} exactly like the PQ2 LUT entries, so the post-mma group scale still applies.
+__device__ __forceinline__ void ptq1_wmma2_aw8(const std::uint8_t* __restrict__ codes_row,
+                                               const std::uint8_t* __restrict__ highs_row,
+                                               int g, int ki, int half,
+                                               unsigned aw4[4]) {
+    const std::uint8_t* c =
+        codes_row + static_cast<std::int64_t>(g) * PTQ1RowSplitStorage::kCodeBytesPerGroup;
+    float v[8];
+    if (ki == 7 && half == 1) {
+        const std::uint8_t* h =
+            highs_row + static_cast<std::int64_t>(g) * PTQ1RowSplitStorage::kHighBytesPerGroup;
+        const unsigned h0 = h[0];
+        const unsigned h1 = h[1];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned raw = (j & 1) ? h1 : h0;
+            const unsigned q   = (raw * static_cast<unsigned>(ternary_pow3(j >> 1))) & 0xFFu;
+            v[j] = static_cast<float>(static_cast<int>(((q * 3u) & 0xFFFFu) >> 8) - 1);
+        }
+    } else {
+        const int trit = (ki <= 4) ? ki : 2 * (ki - 5) + half;
+        const std::uint8_t* src = (ki <= 4) ? (c + 8 * half) : (c + 16);
+        // Eight consecutive code bytes. The code plane is a whole number of 24-byte
+        // groups per row, so every such address is 8-byte aligned.
+        unsigned long long packed;
+        __builtin_memcpy(&packed, src, sizeof(packed));
+        const unsigned p3 = static_cast<unsigned>(ternary_pow3(trit));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned b = static_cast<unsigned>((packed >> (8 * j)) & 0xFFull);
+            const unsigned q = (b * p3) & 0xFFu;
+            v[j] = static_cast<float>(static_cast<int>(((q * 3u) & 0xFFFFu) >> 8) - 1);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __nv_bfloat162 pair = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+        aw4[i] = *reinterpret_cast<const unsigned*>(&pair);
+    }
+}
+
+template <class Schedule, int kCodec = 0>
 __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __restrict__ x,
                                                         const std::uint8_t* __restrict__ codes,
+                                                        const std::uint8_t* __restrict__ highs,
                                                         const std::uint8_t* __restrict__ scales,
                                                         __nv_bfloat16* __restrict__ out,
                                                         std::int32_t rows, std::int32_t k,
@@ -692,7 +743,11 @@ __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __r
                                                         std::int32_t out_row_stride,
                                                         uint2* __restrict__ lut_storage,
                                                         std::int32_t t2_codec) {
-    constexpr int kGroupK = PQ2RowSplitStorage::kGroupK;
+    constexpr int kGroupK   = (kCodec == 1) ? PTQ1RowSplitStorage::kGroupK
+                                            : PQ2RowSplitStorage::kGroupK;
+    constexpr int kCodeBytes = (kCodec == 1) ? PTQ1RowSplitStorage::kCodeBytesPerGroup
+                                             : PQ2RowSplitStorage::kCodeBytesPerGroup;
+    constexpr int kHighBytes = (kCodec == 1) ? PTQ1RowSplitStorage::kHighBytesPerGroup : 0;
 
     // The LUT is declared by the CALLING kernel, not here: a __shared__ array inside a
     // __device__ function that is instantiated by several kernels is a static shared
@@ -701,15 +756,17 @@ __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __r
     // prefill pass lost 30% when it moved in here).
     uint2* lut = lut_storage;
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < 256; i += Schedule::kThreads) {
-        const __nv_bfloat162 lo = __floats2bfloat162_rn(t2_lut_value(i & 3, t2_codec),
-                                                        t2_lut_value((i >> 2) & 3, t2_codec));
-        const __nv_bfloat162 hi = __floats2bfloat162_rn(
-            t2_lut_value((i >> 4) & 3, t2_codec), t2_lut_value((i >> 6) & 3, t2_codec));
-        uint2 entry;
-        entry.x = *reinterpret_cast<const unsigned*>(&lo);
-        entry.y = *reinterpret_cast<const unsigned*>(&hi);
-        lut[i]  = entry;
+    if (kCodec == 0) {
+        for (int i = tid; i < 256; i += Schedule::kThreads) {
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(t2_lut_value(i & 3, t2_codec),
+                                                            t2_lut_value((i >> 2) & 3, t2_codec));
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(
+                t2_lut_value((i >> 4) & 3, t2_codec), t2_lut_value((i >> 6) & 3, t2_codec));
+            uint2 entry;
+            entry.x = *reinterpret_cast<const unsigned*>(&lo);
+            entry.y = *reinterpret_cast<const unsigned*>(&hi);
+            lut[i]  = entry;
+        }
     }
     __syncthreads();
 
@@ -719,10 +776,10 @@ __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __r
     const int row0   = static_cast<int>(blockIdx.x) * Schedule::kBlockRows;
     const int col0   = static_cast<int>(blockIdx.y) * Schedule::kBlockCols;
 
-    const std::int64_t code_row_stride =
-        static_cast<std::int64_t>(groups) * PQ2RowSplitStorage::kCodeBytesPerGroup;
+    const std::int64_t code_row_stride = static_cast<std::int64_t>(groups) * kCodeBytes;
     const std::int64_t scale_row_stride =
         static_cast<std::int64_t>(groups) * PQ2RowSplitStorage::kScaleBytesPerGroup;
+    const std::int64_t high_row_stride = static_cast<std::int64_t>(groups) * kHighBytes;
 
     // A side: this lane decodes weight row (warp*16 + lane&15), k-half (lane>>4).
     const int a_row       = row0 + warp * 16 + (lane & 15);
@@ -730,6 +787,9 @@ __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __r
     const int a_row_safe  = a_ok ? a_row : row0;  // bounded load; the store is guarded
     const std::uint8_t* row_codes =
         codes + static_cast<std::int64_t>(a_row_safe) * code_row_stride;
+    const std::uint8_t* row_highs =
+        (kCodec == 1) ? (highs + static_cast<std::int64_t>(a_row_safe) * high_row_stride)
+                      : nullptr;
     const unsigned a_byte_shift = (lane >> 4) * 16;  // lanes 0-15: bytes 0-1, 16-31: 2-3
     const int a_khalf           = (lane >> 4) * 8;
 
@@ -764,14 +824,26 @@ __device__ __forceinline__ void pq2_rowsplit_wmma2_body(const __nv_bfloat16* __r
 
 #pragma unroll
         for (int ki = 0; ki < Schedule::kKSteps; ++ki) {
-            // One u32 of code bytes covers this k-step's 16 weights; both k-halves
-            // select their byte pair from it (same load, L2 broadcast).
-            const std::uint32_t cw =
-                *reinterpret_cast<const std::uint32_t*>(row_codes + g * PQ2RowSplitStorage::kCodeBytesPerGroup + ki * 4);
-            const uint2 e0 = lut[(cw >> a_byte_shift) & 0xFFu];
-            const uint2 e1 = lut[(cw >> (a_byte_shift + 8)) & 0xFFu];
-            const float aw[4] = {__uint_as_float(e0.x), __uint_as_float(e0.y),
-                                 __uint_as_float(e1.x), __uint_as_float(e1.y)};
+            float aw[4];
+            if (kCodec == 1) {
+                unsigned aw4[4];
+                ptq1_wmma2_aw8(row_codes, row_highs, g, ki, lane >> 4, aw4);
+                aw[0] = __uint_as_float(aw4[0]);
+                aw[1] = __uint_as_float(aw4[1]);
+                aw[2] = __uint_as_float(aw4[2]);
+                aw[3] = __uint_as_float(aw4[3]);
+            } else {
+                // One u32 of code bytes covers this k-step's 16 weights; both k-halves
+                // select their byte pair from it (same load, L2 broadcast).
+                const std::uint32_t cw = *reinterpret_cast<const std::uint32_t*>(
+                    row_codes + g * PQ2RowSplitStorage::kCodeBytesPerGroup + ki * 4);
+                const uint2 e0 = lut[(cw >> a_byte_shift) & 0xFFu];
+                const uint2 e1 = lut[(cw >> (a_byte_shift + 8)) & 0xFFu];
+                aw[0] = __uint_as_float(e0.x);
+                aw[1] = __uint_as_float(e0.y);
+                aw[2] = __uint_as_float(e1.x);
+                aw[3] = __uint_as_float(e1.y);
+            }
 #pragma unroll
             for (int ni = 0; ni < Schedule::kNTiles; ++ni) {
                 const int tok      = col0 + ni * 16 + (lane & 15);
@@ -816,8 +888,23 @@ void pq2_rowsplit_wmma2_kernel(const __nv_bfloat16* __restrict__ x,
                                std::int32_t out_row_stride,
                                std::int32_t t2_codec) {
     __shared__ uint2 lut_storage[256];
-    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Schedule>(x, codes, scales, out, rows, k, cols,
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Schedule>(x, codes, nullptr, scales, out, rows, k, cols,
                                                       out_row_stride, lut_storage, t2_codec);
+}
+
+// PTQ1_0 prefill: same tiling and accumulator geometry as pq2_rowsplit_wmma2_kernel, but the
+// eight weights per lane are decoded from the base-3 code plane instead of the two-bit LUT.
+// grids: (div_up(rows,64), div_up(tokens,32)). No shared LUT is needed (passes nullptr).
+__global__ __launch_bounds__(PQ2RowSplitWmma2Schedule::kThreads)
+void pq2_rowsplit_wmma2_ptq1_kernel(const __nv_bfloat16* __restrict__ x,
+                                    const std::uint8_t* __restrict__ codes,
+                                    const std::uint8_t* __restrict__ highs,
+                                    const std::uint8_t* __restrict__ scales,
+                                    __nv_bfloat16* __restrict__ out, std::int32_t rows,
+                                    std::int32_t k, std::int32_t cols,
+                                    std::int32_t out_row_stride) {
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Schedule, 1>(x, codes, highs, scales, out, rows, k,
+                                                         cols, out_row_stride, nullptr, 0);
 }
 
 // Token block 16: the verify pass (T = 2..16) rides this one.
@@ -830,7 +917,7 @@ void pq2_rowsplit_wmma2_bn16_kernel(const __nv_bfloat16* __restrict__ x,
                                std::int32_t out_row_stride,
                                std::int32_t t2_codec) {
     __shared__ uint2 lut_storage[256];
-    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Schedule16>(x, codes, scales, out, rows, k, cols,
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Schedule16>(x, codes, nullptr, scales, out, rows, k, cols,
                                                       out_row_stride, lut_storage, t2_codec);
 }
 
@@ -850,7 +937,7 @@ void pq2_rowsplit_wmma2_r32c16_kernel(const __nv_bfloat16* __restrict__ x,
                                std::int32_t out_row_stride,
                                std::int32_t t2_codec) {
     __shared__ uint2 lut_storage[256];
-    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<32, 16>>(x, codes, scales, out, rows, k, cols,
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<32, 16>>(x, codes, nullptr, scales, out, rows, k, cols,
                                                       out_row_stride, lut_storage, t2_codec);
 }
 
@@ -863,7 +950,7 @@ void pq2_rowsplit_wmma2_r16c16_kernel(const __nv_bfloat16* __restrict__ x,
                                std::int32_t out_row_stride,
                                std::int32_t t2_codec) {
     __shared__ uint2 lut_storage[256];
-    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<16, 16>>(x, codes, scales, out, rows, k, cols,
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<16, 16>>(x, codes, nullptr, scales, out, rows, k, cols,
                                                       out_row_stride, lut_storage, t2_codec);
 }
 
@@ -876,7 +963,7 @@ void pq2_rowsplit_wmma2_r32c32_kernel(const __nv_bfloat16* __restrict__ x,
                                std::int32_t out_row_stride,
                                std::int32_t t2_codec) {
     __shared__ uint2 lut_storage[256];
-    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<32, 32>>(x, codes, scales, out, rows, k, cols,
+    pq2_rowsplit_wmma2_body<PQ2RowSplitWmma2Shape<32, 32>>(x, codes, nullptr, scales, out, rows, k, cols,
                                                       out_row_stride, lut_storage, t2_codec);
 }
 

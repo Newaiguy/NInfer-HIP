@@ -66,9 +66,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     // AMD port: ternary folded basis (Bonsai) — [2*intermediate, T] projection scratch + rotation.
     if (qtype == QType::PTQ1_0_G128 || qtype == QType::PQ2_0_G128 ||
         qtype == QType::T2_G128_FP16) {
-        if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument("linear_swiglu workspace: ternary admits only A16");
-        }
+        // Same launch for every declared activation policy: the schedule reads 16-bit inputs.
         return detail::ternary_projection_workspace_bytes(gate_up_rows, input_rows, max_tokens);
     }
     throw std::invalid_argument("linear_swiglu workspace: unsupported weight format");
@@ -135,9 +133,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     }
 
     if (ternary_weight) {
-        if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument("ternary linear_swiglu admits only A16");
-        }
+        // Same shared ternary GEMM for every declared activation policy (16-bit inputs only).
         // out = silu(gate) * up. No fused ternary SwiGLU kernel: project the whole fused parent
         // with the shared ternary GEMM (which also maps x into the folded basis), then reuse the
         // existing elementwise silu_mul over the two half-row ranges.

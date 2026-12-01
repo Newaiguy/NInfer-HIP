@@ -177,6 +177,9 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
     }
     std::vector<CopyRange> ranges;
+    // Objects repacked on the host (PTQ1 ternary bodies) bypass the staged copy ranges, so their
+    // bytes are accounted separately instead of being matched against `ranges`.
+    std::uint64_t repacked_bytes = 0;
     for (const auto& placement : plan.device_objects) {
         const auto& geometry = reader.geometry(placement.object);
         auto& object         = out.objects_.at(placement.object.index);
@@ -196,6 +199,39 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         object.device =
             WeightParent{geometry, static_cast<const std::byte*>(storage.data), divisor};
         const auto& descriptor = reader.directory().tensor(placement.object);
+        // Bonsai 2.5 PTQ1 artifacts store the ternary body interleaved: each 128-weight group is
+        // 28 bytes [24 code][2 high][2 scale], while the row-split geometry expects three separate
+        // planes. Both layouts take the same byte count, so a straight copy scrambles the payload
+        // without failing a size check; repack the groups instead.
+        if (geometry.format == QType::PTQ1_0_G128) {
+            constexpr std::uint64_t kGroupBytes = 28;
+            std::vector<std::byte> source(static_cast<std::size_t>(descriptor.bytes));
+            reader.read_into(descriptor.offset, source);
+            out.stats_.read_bytes =
+                checked_add(out.stats_.read_bytes, descriptor.bytes, "read bytes");
+            std::vector<std::byte> packed(static_cast<std::size_t>(geometry.bytes));
+            const std::uint64_t groups = geometry.code_bytes_per_row / 24U;
+            const std::uint64_t rows =
+                groups == 0 ? 0 : geometry.code_bytes / geometry.code_bytes_per_row;
+            auto* codes  = packed.data();
+            auto* highs  = codes + geometry.high_offset;
+            auto* scales = codes + geometry.scale_offset;
+            for (std::uint64_t r = 0; r < rows; ++r) {
+                for (std::uint64_t g = 0; g < groups; ++g) {
+                    const auto src = static_cast<std::size_t>((r * groups + g) * kGroupBytes);
+                    const auto dst = static_cast<std::size_t>(r * groups + g);
+                    std::copy_n(source.data() + src, 24U, codes + dst * 24U);
+                    std::copy_n(source.data() + src + 24U, 2U, highs + dst * 2U);
+                    std::copy_n(source.data() + src + 26U, 2U, scales + dst * 2U);
+                }
+            }
+            check_cuda(cudaMemcpy(storage.data, packed.data(),
+                                  static_cast<std::size_t>(geometry.bytes),
+                                  cudaMemcpyHostToDevice),
+                       "upload repacked PTQ1 weights");
+            repacked_bytes = checked_add(repacked_bytes, geometry.bytes, "repacked bytes");
+            continue;
+        }
         for (const auto& segment : reader.segments(descriptor.offset, descriptor.bytes)) {
             ranges.push_back({segment.file_index, segment.file_offset,
                               checked_add(segment.file_offset, segment.bytes, "copy range"),
@@ -285,10 +321,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
     for (const auto& slot : slots) { slot->wait(); }
     completion.finish();
-    if (copied != total || next_range != ranges.size()) {
+    if (checked_add(copied, repacked_bytes, "uploaded bytes") != total ||
+        next_range != ranges.size()) {
         throw ArtifactError("incomplete device upload");
     }
-    out.stats_.h2d_bytes = copied;
+    out.stats_.h2d_bytes = checked_add(copied, repacked_bytes, "uploaded bytes");
     out.stats_.upload_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     slots.clear();

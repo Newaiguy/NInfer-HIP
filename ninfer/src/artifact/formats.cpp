@@ -59,6 +59,12 @@ QType parse_format(std::string_view name) {
     if (name == "BF16") { return QType::BF16; }
     if (name == "FP32") { return QType::FP32; }
     if (name == "I32") { return QType::INT32; }
+    // Bonsai 2.5 (iamwavecut v3 artifacts) spell the PTQ1 model body with the ggml tag while the
+    // payload is the portable PTQ1_0_G128 format.
+    if (name == "gguf_ptq1_0") { return QType::PTQ1_0_G128; }
+    // NOTE: a "gguf_q4_0" tag (the q4_0 MTP head of the PQ2 artifact) has no QType yet - the
+    // enum only carries the GGUF_K/IQ block types, so adding Q4_0 weights is a kernel job, not a
+    // one-line mapping.
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 

@@ -162,6 +162,31 @@ void launch_pq2_gemv_tile(const Tensor& x, const Weight& w, Tensor& out,
         throw std::invalid_argument("ternary gemv: K must be a whole number of 128-groups");
     }
     const std::int32_t groups_per_row = w.k / 128;
+    if (w.qtype == QType::PTQ1_0_G128) {
+        const unsigned ptq1_grid = static_cast<unsigned>(div_up(w.n, kGemvWarpsPerBlock));
+        const dim3 ptq1_block(kGemvWarpsPerBlock * 32, 1u, 1u);
+        if (tokens <= 1) {
+            ternary_ptq1_gemv_kernel<<<ptq1_grid, ptq1_block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(w.qdata),
+                static_cast<const std::uint8_t*>(w.qhigh),
+                static_cast<const std::uint8_t*>(w.scales),
+                static_cast<__nv_bfloat16*>(out.data), w.n, groups_per_row);
+        } else if (tokens <= 4) {
+            // Verify pass (T = draft + 1 <= 4): one weight read decoded once, kT accumulators.
+            ternary_ptq1_gemv_tile_kernel<4><<<ptq1_grid, ptq1_block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(w.qdata),
+                static_cast<const std::uint8_t*>(w.qhigh),
+                static_cast<const std::uint8_t*>(w.scales),
+                static_cast<__nv_bfloat16*>(out.data), w.n, groups_per_row, tokens,
+                out_row_stride);
+        } else {
+            throw std::invalid_argument("ternary gemv: PTQ1 tile kernel covers at most 4 tokens");
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const unsigned grid               = static_cast<unsigned>(div_up(w.n, kGemvWarpsPerBlock));
     const dim3 block(kGemvWarpsPerBlock * 32, 1u, 1u);
     if (tokens <= 1) {
@@ -230,13 +255,53 @@ void launch_by_qtype(const Tensor& x, const Weight& w, Tensor& out, std::int32_t
 // true for every width in this model (5120/6144/10240/17408 are all whole 128-groups), and checked
 // here rather than assumed, because the GEMV reads whole groups without a column guard.
 bool gemv_admits(const Tensor& x, const Weight& w, std::int32_t max_tokens) {
-    return (w.qtype == QType::PQ2_0_G128 || w.qtype == QType::T2_G128_FP16) &&
-           w.qhigh == nullptr && w.padded_shape[1] == w.k && (w.k % 128) == 0 &&
-           x.ne[1] >= 1 && x.ne[1] <= max_tokens;
+    if (w.padded_shape[1] != w.k || (w.k % 128) != 0 || x.ne[1] < 1 || x.ne[1] > max_tokens) {
+        return false;
+    }
+    if (w.qtype == QType::PTQ1_0_G128) {
+        // PTQ1 carries its 2-byte high plane unconditionally; the tile GEMV reads it directly.
+        return w.qhigh != nullptr;
+    }
+    return (w.qtype == QType::PQ2_0_G128 || w.qtype == QType::T2_G128_FP16) && w.qhigh == nullptr;
+}
+
+void launch_ptq1_gemv(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    const std::int32_t groups_per_row = w.k / 128;
+    const unsigned grid = static_cast<unsigned>(div_up(w.n, kGemvWarpsPerBlock));
+    const dim3 block(kGemvWarpsPerBlock * 32, 1u, 1u);
+    ternary_ptq1_gemv_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+        static_cast<const std::uint8_t*>(w.qhigh), static_cast<const std::uint8_t*>(w.scales),
+        static_cast<__nv_bfloat16*>(out.data), w.n, groups_per_row);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_ternary_gemm_t1(const Tensor& x, const Weight& w, Tensor& out,
                             std::int32_t out_row_stride, cudaStream_t stream) {
+    if (w.qtype == QType::PTQ1_0_G128 && x.ne[1] == 1 && (w.k % 128) == 0 &&
+        w.padded_shape[1] == w.k) {
+        // A/B: PTQ1 decode through the register-fragment WMMA kernel (grid_y = 1) instead
+        // of the SIMT base-3 GEMV. Off by default until it is measured.
+        static const bool ptq1_t1_wmma = [] {
+            const char* v = std::getenv("NINFER_PTQ1_T1_WMMA");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (ptq1_t1_wmma && (w.k % kTernaryMmaChunkK) == 0 && out_row_stride >= w.n) {
+            TernaryTraceScope trace("ptq1_wmma_t1", w.n, w.k, 1);
+            const dim3 grid(
+                static_cast<unsigned>(div_up(w.n, PQ2RowSplitWmma2Schedule::kBlockRows)), 1u);
+            pq2_rowsplit_wmma2_ptq1_kernel<<<grid, PQ2RowSplitWmma2Schedule::kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const std::uint8_t*>(w.qdata),
+                static_cast<const std::uint8_t*>(w.qhigh),
+                static_cast<const std::uint8_t*>(w.scales),
+                static_cast<__nv_bfloat16*>(out.data), w.n, w.k, 1, out_row_stride);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        launch_ptq1_gemv(x, w, out, stream);
+        return;
+    }
     if (gemv_admits(x, w, 1)) {
         // AMD port (gfx1201): the shared-memory-activation GEMV collapses the
         // per-row activation re-read that capped the one-row-per-warp kernel at
@@ -460,8 +525,12 @@ void launch_ternary_gemm_t1(const Tensor& x, const Weight& w, Tensor& out,
 // the GEMV. Selected inside launch_ternary_gemm_t8; roll back with NINFER_TERNARY_MMA=0.
 // ---------------------------------------------------------------------------
 bool mma_admits(const Weight& w, std::int32_t out_row_stride) {
-    return (w.qtype == QType::PQ2_0_G128 || w.qtype == QType::T2_G128_FP16) &&
-           w.qhigh == nullptr && w.padded_shape[1] == w.k &&
+    const bool pq2 = (w.qtype == QType::PQ2_0_G128 || w.qtype == QType::T2_G128_FP16) &&
+                     w.qhigh == nullptr;
+    // PTQ1 keeps its high-trit plane in qhigh, so requiring it also proves the layout
+    // really is the base-3 one (the code plane alone looks like a 24-byte PQ2 group).
+    const bool ptq1 = w.qtype == QType::PTQ1_0_G128 && w.qhigh != nullptr;
+    return (pq2 || ptq1) && w.padded_shape[1] == w.k &&
            (w.k % kTernaryMmaChunkK) == 0 && out_row_stride >= w.n;
 }
 
@@ -491,6 +560,20 @@ void launch_pq2_mma_small_t(const Tensor& x, const Weight& w, Tensor& out,
 void launch_pq2_mma_prefill(const Tensor& x, const Weight& w, Tensor& out,
                             std::int32_t out_row_stride, cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];
+    if (w.qtype == QType::PTQ1_0_G128) {
+        // PTQ1: the same tiling, fragment ownership and post-mma group scale as the PQ2
+        // kernel; only the per-lane 8-weight decode differs (base-3 codes instead of the
+        // 256-entry LUT). Decode cost is ~6 ALU per weight against one shared load.
+        const dim3 pgrid(
+            static_cast<unsigned>(div_up(w.n, PQ2RowSplitWmma2Schedule::kBlockRows)),
+            static_cast<unsigned>(div_up(tokens, PQ2RowSplitWmma2Schedule::kBlockCols)), 1u);
+        pq2_rowsplit_wmma2_ptq1_kernel<<<pgrid, PQ2RowSplitWmma2Schedule::kThreads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const std::uint8_t*>(w.qhigh), static_cast<const std::uint8_t*>(w.scales),
+            static_cast<__nv_bfloat16*>(out.data), w.n, w.k, tokens, out_row_stride);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     static const bool use_sw = [] {
         const char* v = std::getenv("NINFER_PREFILL_SW");
         return v != nullptr && std::string(v) == "1";
@@ -617,7 +700,7 @@ void launch_ternary_gemm_t8(const Tensor& x, const Weight& w, Tensor& out,
         return v != nullptr && v[0] == '1';
     }();
     if (ternary_mma_enabled() && mma_admits(w, out_row_stride) && x.ne[1] >= 2 && x.ne[1] < 16 &&
-        force_small_t) {
+        force_small_t && w.qtype != QType::PTQ1_0_G128) {
         TernaryTraceScope trace("mma_small_t", w.n, w.k, x.ne[1]);
         launch_pq2_mma_small_t(x, w, out, out_row_stride, x.ne[1], stream);
         return;
@@ -626,6 +709,14 @@ void launch_ternary_gemm_t8(const Tensor& x, const Weight& w, Tensor& out,
     // q4_rowsplit_gemm_mma.cuh). Validated against a CPU oracle by probe/prefill_probe.cu
     // (12/12 cases at bf16 half-ulp, incl. partial blocks / padded stride / K=5120).
     // Small-T verify (T = 2..15) joins it: the same kernel, grid_y = 1.
+    // PTQ1 verify/decode (T = 2..4): the MMA prefill kernel pads those tokens to a 32-token tile
+    // and pays the base-3 decode chain on every slot; the dedicated tile GEMV reads each weight
+    // once and reuses one decoded quadruple across the tokens (measured against the MMA path).
+    if (w.qtype == QType::PTQ1_0_G128 && x.ne[1] <= 4 && gemv_admits(x, w, 4)) {
+        TernaryTraceScope trace("ptq1_gemv_tile", w.n, w.k, x.ne[1]);
+        launch_pq2_gemv_tile(x, w, out, out_row_stride, x.ne[1], stream);
+        return;
+    }
     if (ternary_mma_enabled() && mma_admits(w, out_row_stride) && x.ne[1] >= 2) {
         TernaryTraceScope trace("mma_prefill", w.n, w.k, x.ne[1]);
         launch_pq2_mma_prefill(x, w, out, out_row_stride, stream);

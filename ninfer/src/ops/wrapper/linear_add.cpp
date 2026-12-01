@@ -149,9 +149,8 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
     // AMD port: ternary folded basis (Bonsai) — [N, T] projection scratch + rotation buffer.
     if (qtype == QType::PTQ1_0_G128 || qtype == QType::PQ2_0_G128 ||
         qtype == QType::T2_G128_FP16) {
-        if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument("linear_add workspace: ternary admits only A16");
-        }
+        // The ternary schedule only reads 16-bit activations, so A8/A4 declarations do not
+        // change the scratch size — they are accepted here and folded onto the same launch.
         return detail::ternary_projection_workspace_bytes(output_rows, input_rows, max_tokens);
     }
     throw std::invalid_argument("linear_add workspace: unsupported weight format");
@@ -269,9 +268,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     // maps x into the folded basis) and the existing elementwise residual add.
     if (w.qtype == QType::PTQ1_0_G128 || w.qtype == QType::PQ2_0_G128 ||
         w.qtype == QType::T2_G128_FP16) {
-        if (policy != LinearPolicy::A16Only) {
-            throw std::invalid_argument("ternary linear_add admits only A16");
-        }
+        // Same schedule for every declared activation policy; the atom only reads 16-bit inputs.
         Tensor projected = ws.alloc(DType::BF16, {w.n, t});
         detail::ternary_dispatch(x, w, projected, policy, &ws, stream);
         residual_add(projected, residual_out, stream);

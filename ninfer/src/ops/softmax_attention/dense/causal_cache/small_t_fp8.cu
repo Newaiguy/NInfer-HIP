@@ -189,6 +189,7 @@ void causal_attention_small_t_fp8_launch(
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
     Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out, cudaStream_t stream) {
+    { static bool nanocheck_route_ = false; if (!nanocheck_route_) { nanocheck_route_ = true; std::fprintf(stderr, "[route] small_t_fp8\n"); } }
     const CausalAppendInput input{static_cast<const __nv_bfloat16*>(k.data),
                                   static_cast<const __nv_bfloat16*>(v.data)};
     const CausalSmallTInvocation invocation{

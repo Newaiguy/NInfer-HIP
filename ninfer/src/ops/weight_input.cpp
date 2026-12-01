@@ -192,7 +192,11 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
         const bool supported =
             (moe && format == QType::Q8_G32_FP16) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
-                       (attention && format == QType::BF16)));
+                       (attention && format == QType::BF16) ||
+                       // Bonsai 2.5 / v3 ternary: the four parts arrive as one contiguous
+                       // row-split parent, so the paired-native branch below never runs.
+                       format == QType::PTQ1_0_G128 || format == QType::PQ2_0_G128 ||
+                       format == QType::T2_G128_FP16));
         require(supported, "input projection: unsupported single-parent format");
         return result;
     }

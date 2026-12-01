@@ -41,6 +41,11 @@ enum class KvCacheStorage : std::uint8_t {
     // lattice and stored as packed signed int4 (G64 scale), paired with the packed
     // int4 value plane (G32 scale). Appended last so existing values keep numbering.
     RotatedInt4KeyInt4ValueE8,
+    // rk8v4 (A-plan experiment): K stored EXPANDED as signed int8 over the same D256
+    // rotation and G64 scale as rk4v4-e8, paired with the same packed int4 value plane.
+    // Costs 256B instead of 128B per key row but makes the decode key loop issue two
+    // int8 dot4 instructions instead of unpacking eight nibbles per lane.
+    RotatedInt8KeyInt4ValueE8,
 };
 
 enum class EnginePurpose : std::uint8_t {

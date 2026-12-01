@@ -129,4 +129,42 @@ kv_cache_nvfp4_dequant_f16x16(const std::uint8_t* codes, std::uint8_t scale_code
     };
 }
 
+// Decode one contiguous G16 NVFP4 group and store its two FP16 halves immediately. Keeping the
+// first four products dead before decoding the second half avoids the x16 return object's live
+// register footprint while still sharing one 64-bit code load and one scale conversion.
+__device__ __forceinline__ void
+kv_cache_nvfp4_dequant_store_f16x16(__half* lo_dst, __half* hi_dst, const std::uint8_t* codes,
+                                    std::uint8_t scale_code) {
+    const std::uint64_t packed = load_vec<std::uint64_t>(codes);
+    const std::uint8_t* bytes  = reinterpret_cast<const std::uint8_t*>(&packed);
+    __nv_fp8_e4m3 encoded_scale;
+    encoded_scale.__x    = scale_code;
+    const __half scale   = static_cast<__half>(encoded_scale);
+    const __half2 scale2 = __halves2half2(scale, scale);
+    {
+        unsigned half_bits[4];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            __nv_fp4x2_e2m1 encoded;
+            encoded.__x         = bytes[pair];
+            const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+            half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
+        }
+        store_vec(lo_dst, make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),
+                                    static_cast<int>(half_bits[2]), static_cast<int>(half_bits[3])));
+    }
+    {
+        unsigned half_bits[4];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            __nv_fp4x2_e2m1 encoded;
+            encoded.__x         = bytes[pair + 4];
+            const __half2 value = __hmul2(static_cast<__half2>(encoded), scale2);
+            half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
+        }
+        store_vec(hi_dst, make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),
+                                    static_cast<int>(half_bits[2]), static_cast<int>(half_bits[3])));
+    }
+}
+
 } // namespace ninfer::ops

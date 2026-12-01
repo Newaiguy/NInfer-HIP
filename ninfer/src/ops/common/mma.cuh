@@ -577,14 +577,97 @@ static NINFER_MMA_NOINLINE __device__ void mma_f16(float& c0, float& c1, float& 
 
 // --- formats without an RDNA4 path: trap loudly ------------------------------
 // NOTE: mma_s8 lives in the NINFER_HW_WMMMA block above (hardware i8 WMMA path
-// since B21); mma_fp8_e4m3 / mma_nvfp4_e4m3 are still unported on gfx12.
+// since B21); mma_fp8_e4m3 is emulated on gfx12 (see below), nvfp4 is still unported.
 
-__device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3,
-                                             unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                             unsigned b0, unsigned b1) {
-    (void)c0; (void)c1; (void)c2; (void)c3; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0;
-    (void)b1;
-    __builtin_trap(); // fp8 WMMA not ported yet
+// E4M3FN scalar decode (bias 7, no infinities, 0x7F/0xFF are the only NaN patterns).
+static __device__ __forceinline__ float fp8_e4m3_bits_to_float(unsigned bits) {
+    const unsigned e = (bits >> 3) & 0xFu;
+    const unsigned m = bits & 0x7u;
+    if (e == 0xFu && m == 0x7u) { return 0.0f; } // E4M3FN: only S.1111.111 is NaN; S.1111.000..110 are finite 256..448
+    float v;
+    if (e == 0u) {
+        v = static_cast<float>(m) * 0x1p-9f;
+    } else {
+        v = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    }
+    return (bits & 0x80u) ? -v : v;
+}
+
+// Four E4M3FN codes packed in one register dotted with four more (m16n8k32 lane slice).
+static __device__ __forceinline__ float fp8_dot4(unsigned a, unsigned b) {
+    float d = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned sh = 8u * j;
+        d = fmaf(fp8_e4m3_bits_to_float((a >> sh) & 0xFFu), fp8_e4m3_bits_to_float((b >> sh) & 0xFFu), d);
+    }
+    return d;
+}
+
+// m16n8k32 row.col f32.e4m3.e4m3 emulation for gfx12, which has no dense FP8 WMMA
+// (clang only exposes the sparse swmmac form). Fragment mapping matches the
+// NVIDIA atom the callers were written against: four codes per register, lane t
+// owns k-slice 4t..4t+3 (a0/b0) and 4t+16..4t+19 (a2/b1).
+// gfx12 hardware FP8 WMMA (E4M3 x E4M3 -> FP32). AMD ROCm RDNA4 FP8 GEMM blog (2026-10-23):
+// operand per lane = 2 packed int32 (8 fp8 = k values 8*(lane/16)+0..7),
+// accumulator per lane = 8 floats = column lane%16, rows 8*(lane/16)+0..7.
+static NINFER_MMA_NOINLINE __device__ void mma_fp8_e4m3_hw(const int2& a, const int2& b,
+                                                           float d[8]) {
+#if defined(NINFER_HW_WMMMA)
+    float __attribute__((ext_vector_type(8))) acc;
+    int __attribute__((ext_vector_type(2))) av;
+    int __attribute__((ext_vector_type(2))) bv;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = d[i];
+    av[0] = a.x; av[1] = a.y;
+    bv[0] = b.x; bv[1] = b.y;
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(av, bv, acc);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[i] = acc[i];
+#else
+    (void)a; (void)b; (void)d;
+#endif
+}
+
+static NINFER_MMA_NOINLINE __device__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3,
+                                                        unsigned a0, unsigned a1, unsigned a2,
+                                                        unsigned a3, unsigned b0, unsigned b1) {
+    using namespace mma_port;
+    const std::uint32_t l = lane_id();
+    const std::uint32_t g = l >> 2;
+    const std::uint32_t t = l & 3u;
+    const unsigned m   = 0xffffffffu;
+
+    unsigned a0q[4], a1q[4], a2q[4], a3q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned src = 4u * g + j;
+        a0q[j] = __shfl_sync(m, a0, src);
+        a1q[j] = __shfl_sync(m, a1, src);
+        a2q[j] = __shfl_sync(m, a2, src);
+        a3q[j] = __shfl_sync(m, a3, src);
+    }
+    unsigned b0e[4], b1e[4], b0o[4], b1o[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        b0e[j] = __shfl_sync(m, b0, 8u * t + j);
+        b1e[j] = __shfl_sync(m, b1, 8u * t + j);
+        b0o[j] = __shfl_sync(m, b0, 8u * t + 4u + j);
+        b1o[j] = __shfl_sync(m, b1, 8u * t + 4u + j);
+    }
+
+    float d00 = c0, d01 = c1, d10 = c2, d11 = c3;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        d00 = fmaf(1.0f, fp8_dot4(a0q[j], b0e[j]) + fp8_dot4(a2q[j], b1e[j]), d00);
+        d01 = fmaf(1.0f, fp8_dot4(a0q[j], b0o[j]) + fp8_dot4(a2q[j], b1o[j]), d01);
+        d10 = fmaf(1.0f, fp8_dot4(a1q[j], b0e[j]) + fp8_dot4(a3q[j], b1e[j]), d10);
+        d11 = fmaf(1.0f, fp8_dot4(a1q[j], b0o[j]) + fp8_dot4(a3q[j], b1o[j]), d11);
+    }
+    c0 = d00;
+    c1 = d01;
+    c2 = d10;
+    c3 = d11;
 }
 
 // fp32 -> tf32 (round-to-nearest-even), matching cvt.rna.tf32.f32. Operands

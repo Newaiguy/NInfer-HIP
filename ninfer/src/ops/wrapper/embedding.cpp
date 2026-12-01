@@ -411,7 +411,10 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
         require_non_empty_tensors(ids, out);
         detail::embed_gather_ptq1_launch(ids, table, out, stream);
         dump_embedding_if_requested(ids, out, stream, "pre");
-        unrotate_folded_embedding(out, table, stream);
+        // Probe: PTQ1 may carry weights outside the folded basis.
+        if (std::getenv("NINFER_PTQ1_NO_UNROTATE") == nullptr) {
+            unrotate_folded_embedding(out, table, stream);
+        }
         dump_embedding_if_requested(ids, out, stream, "post");
         break;
     default:

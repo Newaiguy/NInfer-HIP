@@ -82,6 +82,14 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     WeightGeometry out;
     out.format = format;
     out.layout = layout;
+    // Bonsai 2.5 artifacts tag the ternary body `gguf_blocks_v1`, but the payload is the portable
+    // row-split layout: 28 B per 128 weights (24 code + 2 high + 2 scale), rows contiguous with no
+    // padding. Normalize the tag so the row-split geometry and the row-split binding below apply.
+    if (layout == QuantLayout::GgufBlocks &&
+        (format == QType::PTQ1_0_G128 || format == QType::PQ2_0_G128 ||
+         format == QType::T2_G128_FP16)) {
+        out.layout = QuantLayout::RowSplit;
+    }
     out.shape.assign(shape.begin(), shape.end());
     out.elements = weight_element_count(shape);
     if (layout == QuantLayout::Contiguous) {
@@ -96,7 +104,7 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
     const auto n       = shape[0];
     const auto k       = shape[1];
     out.padded_columns = k;
-    if (layout == QuantLayout::RowSplit) {
+    if (out.layout == QuantLayout::RowSplit) {
         std::uint64_t high_per_group = 0;
         switch (format) {
         case QType::Q4_G64_FP16:
@@ -157,7 +165,7 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 16;
         out.code_bytes          = out.elements / 2;
         out.scale_offset        = aligned(out.code_bytes, 256);
-    } else if (layout == QuantLayout::GgufBlocks) {
+    } else if (out.layout == QuantLayout::GgufBlocks) {
         const auto block = gguf_block_shape(format);
         if (!is_gguf(format) || k % std::uint64_t(block.elements)) {
             throw std::invalid_argument("GgufBlocks requires a ggml block format over whole blocks");

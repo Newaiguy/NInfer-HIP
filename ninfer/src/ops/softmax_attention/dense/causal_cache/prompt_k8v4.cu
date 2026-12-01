@@ -65,6 +65,7 @@ void causal_attention_prompt_k8v4_launch(const Tensor& q, const Tensor& k, const
                                          const Tensor& table_rows, float scale,
                                          PagedKVBatchLayerView cache, Tensor& out,
                                          cudaStream_t stream) {
+    { static bool nanocheck_route_ = false; if (!nanocheck_route_) { nanocheck_route_ = true; std::fprintf(stderr, "[route] prompt_k8v4\n"); } }
     kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
     const auto launch = [&]<bool Masked>() {
         const PagedKVBatchMetadata<Masked> metadata{

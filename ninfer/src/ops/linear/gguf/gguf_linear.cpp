@@ -267,18 +267,25 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     std::vector<Activation> activations;
     std::int32_t plane_rows = 0;
     bool dequantized        = false;
+    bool needs_vector_wide  = false;
     for (const auto& p : products) {
         plane_rows = std::max(plane_rows, p.weight->n);
         dequantized |= !matrix_kernel(*p.weight);
+        // AMD port: wide IQ3_S batches may fall back from the integer tensor-core kernel to
+        // the (16-column chunked) vector kernel, which needs its own activation buffer even
+        // though the weight advertises a matrix kernel.
+        needs_vector_wide |= gguf_type(p.weight->qtype) == gguf::GgmlType::IQ3_S && t > 16;
     }
     auto* plane = static_cast<float*>(
         workspace.alloc_bytes(std::size_t(plane_rows) * t * sizeof(float)).data);
     void* fixup = workspace.alloc_bytes(fixup_bound()).data;
     void* vector_activation = nullptr;
     void* scratch           = nullptr;
-    if (dequantized) {
+    if (dequantized || needs_vector_wide) {
         vector_activation =
             workspace.alloc_bytes(gguf::vector_activation_bytes(k, gguf::kMaxVectorColumns)).data;
+        // Wide IQ3_S batches keep the dequantize-to-bf16 path (fastest prefill on gfx1201),
+        // so its cublas scratch must exist even though the weight advertises a matrix kernel.
         scratch = workspace.alloc_bytes(kDequantizedScratchBytes).data;
     }
 
@@ -288,7 +295,21 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         const bool direct = p.f32 != nullptr && p.epilogue == GgufEpilogue::Store;
         float* out        = direct ? p.f32 + p.row : plane;
         const std::int64_t stride = direct ? p.f32_rows : w.n;
-        if (gguf::has_matrix_kernel(type)) {
+        // Token-1 decode keeps the vector GEMV (a whole WMMA tile per column is wasted);
+        // verify / prefill batches may take the integer tensor-core matrix kernel.
+        const bool matrix_tiles = !(type == gguf::GgmlType::IQ3_S && (t < 2 || t > 16));
+        if (std::getenv("NINFER_GGUF_MMQ_PROBE") != nullptr && type == gguf::GgmlType::IQ3_S) {
+            static bool seen[1024] = {};
+            const int idx          = t < 1024 ? t : 1023;
+            if (!seen[idx]) {
+                seen[idx] = true;
+                std::fprintf(stderr, "[mmq-probe] t=%d rows=%d k=%d matrix=%d env=%d\n", t, w.n, k,
+                             static_cast<int>(matrix_tiles && gguf::has_matrix_kernel(type)),
+                             std::getenv("NINFER_MMQ_IQ3S") != nullptr ? 1 : 0);
+                std::fflush(stderr);
+            }
+        }
+        if (matrix_tiles && gguf::has_matrix_kernel(type)) {
             const int layout = gguf::matrix_activation_layout(type);
             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
                 return a.layout == layout && a.columns == p.input_columns;

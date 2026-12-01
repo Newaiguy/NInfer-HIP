@@ -334,6 +334,9 @@ bool has_matrix_kernel(GgmlType type) {
     // exercised by the text model. Keep it on the verified dequantize+GEMM path unless a caller
     // explicitly opts in with NINFER_MMQ_Q6K=1 (A/B switch for the MTP acceptance investigation).
     if (type == GgmlType::Q6_K && std::getenv("NINFER_MMQ_Q6K") == nullptr) { return false; }
+    // IQ3_S A/B switch: the vector kernel stays the verified default; NINFER_MMQ_IQ3S=1 opts this
+    // block type into the integer tensor-core matrix kernel for wide (prefill / verify) launches.
+    if (type == GgmlType::IQ3_S) { return std::getenv("NINFER_MMQ_IQ3S") != nullptr; }
     return type != GgmlType::IQ1_M && type != GgmlType::IQ4_XS && type != GgmlType::IQ4_NL &&
            type != GgmlType::IQ2_S && type != GgmlType::IQ2_XS && type != GgmlType::IQ2_XXS &&
            type != GgmlType::IQ3_S && type != GgmlType::IQ3_XXS && type != GgmlType::Q4_K;

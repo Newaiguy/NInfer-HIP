@@ -39,6 +39,8 @@ inline constexpr int kGemvWarpsPerBlock = 8;
 inline constexpr int kGemvCodeBytesPerGroup  = 32;
 inline constexpr int kGemvScaleBytesPerGroup = 2;
 inline constexpr int kGemvGroupK             = 128;
+// Shared-memory capacity for staged PTQ1 row scales: k <= 176 * 128 = 22528.
+inline constexpr int kPtq1GemvMaxGroups = 176;
 
 __device__ __forceinline__ float gemv_scale(const std::uint8_t* scale_ptr) {
     // One 16-bit load instead of two byte loads plus a shift/or; the scale plane is 2-byte aligned.
@@ -54,6 +56,26 @@ __device__ __forceinline__ float t2_field(std::uint32_t field) {
                               (1 - 2 * static_cast<int>((field >> 1) & 0x1u)));
 }
 
+// Two-bit packed decode table: entry r holds the five ternary codes of byte r at 2-bit slots,
+// so a code is ((kPtq1Lut[raw] >> (2 * trit)) & 3) - 1 with no multiply or mask.
+__device__ const unsigned kPtq1Lut[256] = {
+    0, 0, 256, 512, 64, 320, 576, 128, 384, 640, 16, 272, 528, 80, 336, 592,
+    144, 400, 656, 32, 32, 288, 544, 96, 352, 608, 160, 416, 672, 4, 260, 516,
+    68, 324, 580, 132, 388, 644, 20, 276, 276, 532, 84, 340, 596, 148, 404, 660,
+    36, 292, 548, 100, 356, 612, 164, 420, 676, 8, 264, 520, 520, 72, 328, 584,
+    136, 392, 648, 24, 280, 536, 88, 344, 600, 152, 408, 664, 40, 296, 552, 552,
+    104, 360, 616, 168, 424, 680, 1, 257, 513, 65, 321, 577, 129, 385, 641, 17,
+    273, 529, 81, 81, 337, 593, 145, 401, 657, 33, 289, 545, 97, 353, 609, 161,
+    417, 673, 5, 261, 517, 69, 325, 325, 581, 133, 389, 645, 21, 277, 533, 85,
+    341, 597, 149, 405, 661, 37, 293, 549, 101, 357, 357, 613, 165, 421, 677, 9,
+    265, 521, 73, 329, 585, 137, 393, 649, 25, 281, 537, 89, 345, 601, 601, 153,
+    409, 665, 41, 297, 553, 105, 361, 617, 169, 425, 681, 2, 258, 514, 66, 322,
+    578, 130, 130, 386, 642, 18, 274, 530, 82, 338, 594, 146, 402, 658, 34, 290,
+    546, 98, 354, 610, 162, 162, 418, 674, 6, 262, 518, 70, 326, 582, 134, 390,
+    646, 22, 278, 534, 86, 342, 598, 150, 406, 406, 662, 38, 294, 550, 102, 358,
+    614, 166, 422, 678, 10, 266, 522, 74, 330, 586, 138, 394, 650, 650, 26, 282,
+    538, 90, 346, 602, 154, 410, 666, 42, 298, 554, 106, 362, 618, 170, 426, 682,
+};
 __global__ __launch_bounds__(kGemvWarpsPerBlock * 32)
 void ternary_pq2_gemv_kernel(const __nv_bfloat16* __restrict__ x,
                              const std::uint8_t* __restrict__ codes,
@@ -103,6 +125,439 @@ void ternary_pq2_gemv_kernel(const __nv_bfloat16* __restrict__ x,
     if (lane == 0) { out[warp] = __float2bfloat16_rn(accumulator); }
 }
 
+// PTQ1_0 decode GEMV (T == 1): same warp-per-row skeleton as PQ2_0, different packing. 24 code
+// bytes carry 120 weights as five trits per byte; weights 120..127 live one trit each in the 2-byte
+// high plane. Lane l covers columns 4l..4l+3 (at most two code bytes), lanes 30/31 take the high
+// plane. Index map is identical to PTQ1SimtDecodeAtom::decode_one, so results are bit-identical.
+inline constexpr int kPtq1CodeBytesPerGroup = 24;
+inline constexpr int kPtq1HighBytesPerGroup = 2;
+
+__device__ __forceinline__ std::uint8_t ptq1_pow3(int n) {
+    constexpr std::uint8_t kTable[6] = {1, 3, 9, 27, 81, 243};
+    return kTable[n];
+}
+
+__device__ __forceinline__ int ptq1_trit_of(int index) {
+    if (index < 80) { return index >> 4; }
+    if (index < 120) { return (index - 80) >> 3; }
+    return (index - 120) >> 1;
+}
+
+__device__ __forceinline__ int ptq1_byte_of(int index) {
+    if (index < 80) { return index & 15; }
+    if (index < 120) { return 16 + ((index - 80) & 7); }
+    return (index - 120) & 1;
+}
+
+__device__ __forceinline__ float ptq1_value(const std::uint8_t* codes,
+                                            const std::uint8_t* high, int index) {
+    std::uint8_t raw;
+    int trit;
+    if (index < 80) {
+        trit = index >> 4;
+        raw  = codes[index & 15];
+    } else if (index < 120) {
+        const int local = index - 80;
+        trit            = local >> 3;
+        raw             = codes[16 + (local & 7)];
+    } else {
+        const int local = index - 120;
+        trit            = local >> 1;
+        raw             = high[local & 1];
+    }
+    const std::uint8_t q = static_cast<std::uint8_t>(raw * ptq1_pow3(trit));
+    const int xi         = static_cast<int>((static_cast<std::uint16_t>(q) * 3u) >> 8);
+    return static_cast<float>(xi - 1);
+}
+
+__global__ __launch_bounds__(kGemvWarpsPerBlock * 32, 4)
+void ternary_ptq1_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                              const std::uint8_t* __restrict__ codes,
+                              const std::uint8_t* __restrict__ high,
+                              const std::uint8_t* __restrict__ scales,
+                              __nv_bfloat16* __restrict__ out, std::int32_t rows,
+                              std::int32_t groups_per_row) {
+    // Scale plane staging. A 2-byte scale read per group costs a whole 32-byte sector, so at 40
+    // groups per row the scale plane fetches as many bytes as the code plane. Load the row's scales
+    // once with 16-byte vectors (perfectly coalesced) and read them back from shared memory, where
+    // every lane of the warp hits the same broadcast address.
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
+    const int warp = static_cast<int>(blockIdx.x) * kGemvWarpsPerBlock + warp_in_block;
+    const bool active = warp < rows;
+    const bool staged = groups_per_row <= kPtq1GemvMaxGroups && (groups_per_row % 8) == 0;
+
+    __shared__ float scale_s[kGemvWarpsPerBlock][kPtq1GemvMaxGroups];
+    if (staged) {
+        const int row = active ? warp : rows - 1;
+        const std::uint8_t* stage_row =
+            scales + static_cast<std::int64_t>(row) * groups_per_row * kGemvScaleBytesPerGroup;
+        for (int base = 0; base < groups_per_row; base += 8 * 32) {
+            const int g0 = base + lane * 8;
+            if (g0 >= groups_per_row) { continue; }
+            const uint4 vec = *reinterpret_cast<const uint4*>(stage_row + g0 * 2);
+            const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&vec);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                scale_s[warp_in_block][g0 + j] = gemv_scale(bytes + j * 2);
+            }
+        }
+    }
+    __syncthreads();
+    if (!active) { return; }
+
+    const std::uint8_t* code_row =
+        codes + static_cast<std::int64_t>(warp) * groups_per_row * kPtq1CodeBytesPerGroup;
+    const std::uint8_t* high_row =
+        high + static_cast<std::int64_t>(warp) * groups_per_row * kPtq1HighBytesPerGroup;
+    const std::uint8_t* scale_row =
+        scales + static_cast<std::int64_t>(warp) * groups_per_row * kGemvScaleBytesPerGroup;
+
+    // Lane l owns columns 4l..4l+3 of every 128-wide group. Those four codes always sit in
+    // four consecutive bytes of one plane (codes 0..119) or in the two high bytes (120..127),
+    // and the mapping is fixed for the whole row, so resolve it once and load four bytes in
+    // one go per group.
+    const bool high_lane          = lane >= 30;
+    const std::uint8_t* plane_row = high_lane ? high_row : code_row;
+    const int plane_stride_len    = high_lane ? kPtq1HighBytesPerGroup : kPtq1CodeBytesPerGroup;
+    const int code0    = lane * 4;
+    const int byte_ofs = ptq1_byte_of(code0);
+    const unsigned p0  = ptq1_pow3(ptq1_trit_of(code0 + 0));
+    const unsigned p1  = ptq1_pow3(ptq1_trit_of(code0 + 1));
+    const unsigned p2  = ptq1_pow3(ptq1_trit_of(code0 + 2));
+    const unsigned p3  = ptq1_pow3(ptq1_trit_of(code0 + 3));
+    // Lanes 30/31 read the two high bytes as a pair, so their four codes are not contiguous;
+    // keep the scalar path for them and use one 32-bit load for the 30 code lanes.
+    const bool packed_bytes = !high_lane;
+    float accumulator = 0.0f;
+
+    // Four groups per iteration: the per-group loads are independent, so unrolling lets the
+    // memory pipeline keep several of them in flight instead of stalling on one 32-byte sector.
+#pragma unroll 4
+    for (int group = 0; group < groups_per_row; ++group) {
+        const std::uint8_t* plane =
+            plane_row + static_cast<std::int64_t>(group) * plane_stride_len;
+        const std::int32_t base = group * kGemvGroupK + lane * 4;
+        const float2 low = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + base));
+        const float2 next =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + base + 2));
+        unsigned word = 0;
+        if (packed_bytes) {
+            // byte_ofs is always a multiple of four inside the 24-byte group, so this is one
+            // unaligned 32-bit load instead of four byte loads plus shifts.
+            __builtin_memcpy(&word, plane + byte_ofs, 4);
+        } else {
+            const int local = lane * 4 - 120;
+            word = static_cast<unsigned>(plane[local & 1]) |
+                   (static_cast<unsigned>(plane[(local + 1) & 1]) << 8) |
+                   (static_cast<unsigned>(plane[(local + 2) & 1]) << 16) |
+                   (static_cast<unsigned>(plane[(local + 3) & 1]) << 24);
+        }
+        const int xi0 = static_cast<int>((((word & 0xFFu) * p0) & 0xFFu) * 3u >> 8);
+        const int xi1 = static_cast<int>(((((word >> 8) & 0xFFu) * p1) & 0xFFu) * 3u >> 8);
+        const int xi2 = static_cast<int>(((((word >> 16) & 0xFFu) * p2) & 0xFFu) * 3u >> 8);
+        const int xi3 = static_cast<int>(((((word >> 24) & 0xFFu) * p3) & 0xFFu) * 3u >> 8);
+        const float dot = fmaf(static_cast<float>(xi0 - 1), low.x,
+                               fmaf(static_cast<float>(xi1 - 1), low.y,
+                                    fmaf(static_cast<float>(xi2 - 1), next.x,
+                                         static_cast<float>(xi3 - 1) * next.y)));        const float sc = staged
+            ? scale_s[warp_in_block][group]
+            : gemv_scale(scale_row + group * kGemvScaleBytesPerGroup);
+        accumulator = fmaf(sc, dot, accumulator);
+    }    for (int offset = 16; offset > 0; offset >>= 1) {
+        accumulator += __shfl_down_sync(0xffffffffu, accumulator, offset);
+    }
+    if (lane == 0) { out[warp] = __float2bfloat16_rn(accumulator); }
+}
+
+
+
+// PTQ1 T=1 GEMV, four rows per warp -- MEASURED SLOWER, NOT WIRED.
+//
+// Numbers on the 8K task (same 40/40 token ids as the one-row kernel in every configuration):
+//   one row/warp, unroll 4 (wired):      decode 24.37-24.70 t/s
+//   four rows/warp, 2 blocks/SM:         decode 22.60-22.90 t/s
+//   four rows/warp, 4 blocks/SM:         decode 22.55 t/s
+//   one row/warp, unroll 8:              decode 24.09-24.31 t/s
+// Extra rows per warp buy memory parallelism but cost registers and resident warps, and the
+// kernel is instruction-issue bound rather than latency bound; keep it one row per warp.
+//
+// The one-row-per-warp kernel tops out near 145 GB/s of code-plane traffic: a warp has a single
+// 24-byte stream in flight per group, so memory-level parallelism - not bandwidth, not ALU - is
+// what limits it. Here every warp advances four independent rows (warp, warp + stride, ...) and
+// loads the activations once for all four. The group order and the 32-lane shuffle tree are
+// unchanged, so each row's result is bit-identical to the one-row kernel.
+inline constexpr int kPtq1GemvRows = 4;
+
+// Dynamic shared bytes for the four-row kernel: the scale planes of its rows, staged once per
+// CTA (a 2-byte scale read costs a whole 32-byte sector, and with four rows that waste would
+// exceed the code plane itself). Returns 0 when the widths do not fit, which selects the direct
+// (unstaged) scale read.
+inline std::size_t ptq1_gemv_smem_bytes(std::int32_t groups_per_row) {
+    if ((groups_per_row % 8) != 0 || groups_per_row > kPtq1GemvMaxGroups) { return 0; }
+    return static_cast<std::size_t>(kGemvWarpsPerBlock) * kPtq1GemvRows *
+           static_cast<std::size_t>(groups_per_row) * sizeof(float);
+}
+
+__global__ __launch_bounds__(kGemvWarpsPerBlock * 32, 4)
+void ternary_ptq1_gemv4_kernel(const __nv_bfloat16* __restrict__ x,
+                               const std::uint8_t* __restrict__ codes,
+                               const std::uint8_t* __restrict__ high,
+                               const std::uint8_t* __restrict__ scales,
+                               __nv_bfloat16* __restrict__ out, std::int32_t rows,
+                               std::int32_t groups_per_row) {
+    extern __shared__ float scale_s[];  // [warp_in_block][slot][group] when staged
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
+    const int warp          = static_cast<int>(blockIdx.x) * kGemvWarpsPerBlock + warp_in_block;
+    const int stride        = static_cast<int>(gridDim.x) * kGemvWarpsPerBlock;
+
+    const int r0 = warp;
+    const int r1 = warp + stride;
+    const int r2 = warp + 2 * stride;
+    const int r3 = warp + 3 * stride;
+    const bool staged = (groups_per_row % 8) == 0 && groups_per_row <= kPtq1GemvMaxGroups;
+
+    if (staged) {
+        float* base = scale_s + static_cast<std::size_t>(warp_in_block) * kPtq1GemvRows *
+                                   static_cast<std::size_t>(groups_per_row);
+        for (int slot = 0; slot < kPtq1GemvRows; ++slot) {
+            const int r = (slot == 0) ? r0 : (slot == 1) ? r1 : (slot == 2) ? r2 : r3;
+            const int row = (r < rows) ? r : 0;
+            const std::uint8_t* stage_row =
+                scales + static_cast<std::int64_t>(row) * groups_per_row * kGemvScaleBytesPerGroup;
+            for (int g0 = lane * 8; g0 < groups_per_row; g0 += 8 * 32) {
+                const uint4 vec = *reinterpret_cast<const uint4*>(stage_row + g0 * 2);
+                const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&vec);
+                float* dst = base + static_cast<std::size_t>(slot) * groups_per_row + g0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { dst[j] = gemv_scale(bytes + j * 2); }
+            }
+        }
+    }
+    __syncthreads();
+    if (r0 >= rows) { return; }
+
+    const bool high_lane       = lane >= 30;
+    const int code_len         = groups_per_row * kPtq1CodeBytesPerGroup;
+    const int high_len         = groups_per_row * kPtq1HighBytesPerGroup;
+    const int plane_len        = high_lane ? high_len : code_len;
+    const int plane_group_step = high_lane ? kPtq1HighBytesPerGroup : kPtq1CodeBytesPerGroup;
+    const std::uint8_t* plane0 =
+        (high_lane ? high : codes) + static_cast<std::int64_t>(r0) * plane_len;
+    const std::uint8_t* plane1 =
+        (high_lane ? high : codes) + static_cast<std::int64_t>((r1 < rows) ? r1 : 0) * plane_len;
+    const std::uint8_t* plane2 =
+        (high_lane ? high : codes) + static_cast<std::int64_t>((r2 < rows) ? r2 : 0) * plane_len;
+    const std::uint8_t* plane3 =
+        (high_lane ? high : codes) + static_cast<std::int64_t>((r3 < rows) ? r3 : 0) * plane_len;
+    const std::uint8_t* direct0 =
+        scales + static_cast<std::int64_t>((r0 < rows) ? r0 : 0) * groups_per_row * kGemvScaleBytesPerGroup;
+    const std::uint8_t* direct1 =
+        scales + static_cast<std::int64_t>((r1 < rows) ? r1 : 0) * groups_per_row * kGemvScaleBytesPerGroup;
+    const std::uint8_t* direct2 =
+        scales + static_cast<std::int64_t>((r2 < rows) ? r2 : 0) * groups_per_row * kGemvScaleBytesPerGroup;
+    const std::uint8_t* direct3 =
+        scales + static_cast<std::int64_t>((r3 < rows) ? r3 : 0) * groups_per_row * kGemvScaleBytesPerGroup;
+
+    const int code0    = lane * 4;
+    const int byte_ofs = ptq1_byte_of(code0);
+    const unsigned p0  = ptq1_pow3(ptq1_trit_of(code0 + 0));
+    const unsigned p1  = ptq1_pow3(ptq1_trit_of(code0 + 1));
+    const unsigned p2  = ptq1_pow3(ptq1_trit_of(code0 + 2));
+    const unsigned p3  = ptq1_pow3(ptq1_trit_of(code0 + 3));
+    const int high_local = code0 - 120;
+    const float* my_scale =
+        staged ? scale_s + static_cast<std::size_t>(warp_in_block) * kPtq1GemvRows *
+                                static_cast<std::size_t>(groups_per_row)
+               : nullptr;
+
+    auto word_of = [&](const std::uint8_t* plane, int group) -> unsigned {
+        const std::uint8_t* g = plane + static_cast<std::int64_t>(group) * plane_group_step;
+        unsigned word = 0;
+        if (!high_lane) {
+            __builtin_memcpy(&word, g + byte_ofs, 4);
+        } else {
+            word = static_cast<unsigned>(g[high_local & 1]) |
+                   (static_cast<unsigned>(g[(high_local + 1) & 1]) << 8) |
+                   (static_cast<unsigned>(g[(high_local + 2) & 1]) << 16) |
+                   (static_cast<unsigned>(g[(high_local + 3) & 1]) << 24);
+        }
+        return word;
+    };
+    auto dot_of = [&](unsigned word, const float2& low, const float2& next) -> float {
+        const int xi0 = static_cast<int>((((word & 0xFFu) * p0) & 0xFFu) * 3u >> 8);
+        const int xi1 = static_cast<int>(((((word >> 8) & 0xFFu) * p1) & 0xFFu) * 3u >> 8);
+        const int xi2 = static_cast<int>(((((word >> 16) & 0xFFu) * p2) & 0xFFu) * 3u >> 8);
+        const int xi3 = static_cast<int>(((((word >> 24) & 0xFFu) * p3) & 0xFFu) * 3u >> 8);
+        return fmaf(static_cast<float>(xi0 - 1), low.x,
+                    fmaf(static_cast<float>(xi1 - 1), low.y,
+                         fmaf(static_cast<float>(xi2 - 1), next.x,
+                              static_cast<float>(xi3 - 1) * next.y)));
+    };
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+#pragma unroll 2
+    for (int group = 0; group < groups_per_row; ++group) {
+        const std::int32_t base = group * kGemvGroupK + lane * 4;
+        const float2 low  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + base));
+        const float2 next =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + base + 2));
+        const float d0 = dot_of(word_of(plane0, group), low, next);
+        const float d1 = dot_of(word_of(plane1, group), low, next);
+        const float d2 = dot_of(word_of(plane2, group), low, next);
+        const float d3 = dot_of(word_of(plane3, group), low, next);
+        if (staged) {
+            const float* sm = my_scale + static_cast<std::size_t>(group);
+            const std::size_t span = static_cast<std::size_t>(groups_per_row);
+            a0 = fmaf(sm[0 * span], d0, a0);
+            a1 = fmaf(sm[1 * span], d1, a1);
+            a2 = fmaf(sm[2 * span], d2, a2);
+            a3 = fmaf(sm[3 * span], d3, a3);
+        } else {
+            const std::int64_t off = static_cast<std::int64_t>(group) * kGemvScaleBytesPerGroup;
+            a0 = fmaf(gemv_scale(direct0 + off), d0, a0);
+            a1 = fmaf(gemv_scale(direct1 + off), d1, a1);
+            a2 = fmaf(gemv_scale(direct2 + off), d2, a2);
+            a3 = fmaf(gemv_scale(direct3 + off), d3, a3);
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a0 += __shfl_down_sync(0xffffffffu, a0, offset);
+        a1 += __shfl_down_sync(0xffffffffu, a1, offset);
+        a2 += __shfl_down_sync(0xffffffffu, a2, offset);
+        a3 += __shfl_down_sync(0xffffffffu, a3, offset);
+    }
+    if (lane == 0) {
+        if (r0 < rows) { out[r0] = __float2bfloat16_rn(a0); }
+        if (r1 < rows) { out[r1] = __float2bfloat16_rn(a1); }
+        if (r2 < rows) { out[r2] = __float2bfloat16_rn(a2); }
+        if (r3 < rows) { out[r3] = __float2bfloat16_rn(a3); }
+    }
+}
+
+// PTQ1 small-token-tile GEMV (T = 2..15, the speculative VERIFY pass and the batched decode step).
+//
+// The PTQ1 verify pass used to ride the PQ2 WMMA prefill kernel at grid_y = 1, which pads three
+// real tokens out to a 32-token tile: the weight traffic is identical, but every 128-group pays the
+// POW3 ternary decode chain for 32 token slots. This kernel keeps the single-pass weight read and
+// pays the decode once per group, then reuses the decoded quadruple for all kT tokens -- exactly the
+// trade the PQ2 tile kernel makes, with the PTQ1 base-3 mapping. Accumulation order per token is
+// unchanged (group order, then the same 32-lane shfl tree), so the result is bit-identical to the
+// T=1 kernel the first decode step uses.
+template <int kT>
+__global__ __launch_bounds__(kGemvWarpsPerBlock * 32)
+void ternary_ptq1_gemv_tile_kernel(const __nv_bfloat16* __restrict__ x,
+                                   const std::uint8_t* __restrict__ codes,
+                                   const std::uint8_t* __restrict__ high,
+                                   const std::uint8_t* __restrict__ scales,
+                                   __nv_bfloat16* __restrict__ out, std::int32_t rows,
+                                   std::int32_t groups_per_row, std::int32_t tokens,
+                                   std::int32_t out_row_stride) {
+    const int lane          = static_cast<int>(threadIdx.x) & 31;
+    const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
+    const int warp   = static_cast<int>(blockIdx.x) * kGemvWarpsPerBlock + warp_in_block;
+    // Ternary value table, filled before the early return so a partially populated block cannot
+    // miss the barrier. Entry [trit][byte] is the decoded weight as a float.
+    __shared__ float ptq1_lut[5][256];
+    for (int i = static_cast<int>(threadIdx.x); i < 5 * 256; i += static_cast<int>(blockDim.x)) {
+        const int t = i >> 8;
+        const int b = i & 255;
+        const std::uint8_t q  = static_cast<std::uint8_t>(static_cast<std::uint8_t>(b) * ptq1_pow3(t));
+        const int xi          = static_cast<int>((static_cast<std::uint16_t>(q) * 3u) >> 8);
+        ptq1_lut[t][b]        = static_cast<float>(xi - 1);
+    }
+    __syncthreads();
+    if (warp >= rows) { return; }
+
+    const std::uint8_t* code_row =
+        codes + static_cast<std::int64_t>(warp) * groups_per_row * kPtq1CodeBytesPerGroup;
+    const std::uint8_t* high_row =
+        high + static_cast<std::int64_t>(warp) * groups_per_row * kPtq1HighBytesPerGroup;
+    const std::uint8_t* scale_row =
+        scales + static_cast<std::int64_t>(warp) * groups_per_row * kGemvScaleBytesPerGroup;
+
+    const bool high_lane          = lane >= 30;
+    const std::uint8_t* plane_row = high_lane ? high_row : code_row;
+    const int plane_stride_len    = high_lane ? kPtq1HighBytesPerGroup : kPtq1CodeBytesPerGroup;
+    int byte_ofs = 0;
+    const float* lut_p[4];
+    for (int j = 0; j < 4; ++j) {
+        const int index = lane * 4 + j;
+        int trit        = 0;
+        int local       = index;
+        if (index < 80) {
+            trit  = index >> 4;
+            local = index & 15;
+        } else if (index < 120) {
+            trit  = (index - 80) >> 3;
+            local = 16 + ((index - 80) & 7);
+        } else {
+            trit  = (index - 120) >> 1;
+            local = (index - 120) & 1;
+        }
+        if (j == 0) { byte_ofs = local; }
+        lut_p[j]    = ptq1_lut[trit];
+    }
+    const bool packed_bytes = !high_lane;
+
+    float acc[kT];
+#pragma unroll
+    for (int t = 0; t < kT; ++t) { acc[t] = 0.0f; }
+
+    const std::int32_t k = groups_per_row * kGemvGroupK;
+    // Four groups per iteration: the code-word load and the kT activation loads of one group are
+    // independent of the next group's, so unrolling keeps enough memory in flight to cover the
+    // latency instead of stalling on every 24-byte group.
+#pragma unroll 4
+    for (int group = 0; group < groups_per_row; ++group) {
+        const std::uint8_t* plane =
+            plane_row + static_cast<std::int64_t>(group) * plane_stride_len;
+        unsigned word = 0;
+        if (packed_bytes) {
+            __builtin_memcpy(&word, plane + byte_ofs, 4);
+        } else {
+            const int local = lane * 4 - 120;
+            word = static_cast<unsigned>(plane[local & 1]) |
+                   (static_cast<unsigned>(plane[(local + 1) & 1]) << 8) |
+                   (static_cast<unsigned>(plane[(local + 2) & 1]) << 16) |
+                   (static_cast<unsigned>(plane[(local + 3) & 1]) << 24);
+        }
+        const float w0 = lut_p[0][word & 0xFFu];
+        const float w1 = lut_p[1][(word >> 8) & 0xFFu];
+        const float w2 = lut_p[2][(word >> 16) & 0xFFu];
+        const float w3 = lut_p[3][(word >> 24) & 0xFFu];
+        const float sc = gemv_scale(scale_row + group * kGemvScaleBytesPerGroup);
+        const std::int32_t col = group * kGemvGroupK + lane * 4;
+#pragma unroll
+        for (int t = 0; t < kT; ++t) {
+            if (t < tokens) {
+                const __nv_bfloat16* xt = x + static_cast<std::int64_t>(t) * k + col;
+                const float2 low  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xt));
+                const float2 next =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xt + 2));
+                const float dot = fmaf(w0, low.x, fmaf(w1, low.y, fmaf(w2, next.x, w3 * next.y)));
+                acc[t] = fmaf(sc, dot, acc[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < kT; ++t) {
+        float sum = acc[t];
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0 && t < tokens) {
+            out[static_cast<std::int64_t>(t) * out_row_stride + warp] = __float2bfloat16_rn(sum);
+        }
+    }
+}
+
 // Small-token-tile variant, for the speculative VERIFY pass (T = draft + 1, i.e. 2..4).
 //
 // A per-token GEMV would re-read every weight for every token, and weights are exactly what the
@@ -133,6 +588,20 @@ void ternary_pq2_gemv_tile_kernel(const __nv_bfloat16* __restrict__ x,
         t2_lut[i] = make_float4(w[0], w[1], w[2], w[3]);
     }
     __syncthreads();
+    // Ternary value table: entry [trit][byte] is already (xi - 1) as a float, so a code costs one
+    // shared load and one FMA instead of the multiply/mask/multiply/shift chain of the base-3
+    // decode. 5 * 256 * 4 B = 5 KB per CTA, filled once before the row loop.
+    __shared__ float ptq1_lut[5][256];
+    const int pow3_vals[5] = {1, 3, 9, 27, 81};
+    for (int i = static_cast<int>(threadIdx.x); i < 5 * 256; i += static_cast<int>(blockDim.x)) {
+        const int t = i >> 8;
+        const int b = i & 255;
+        const std::uint8_t q = static_cast<std::uint8_t>(static_cast<std::uint8_t>(b) * static_cast<std::uint8_t>(pow3_vals[t]));
+        ptq1_lut[t][b] = static_cast<float>(
+            static_cast<int>((static_cast<std::uint16_t>(q) * 3u) >> 8) - 1);
+    }
+    __syncthreads();
+
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp =
         static_cast<int>(blockIdx.x) * kGemvWarpsPerBlock + (static_cast<int>(threadIdx.x) >> 5);
@@ -1638,5 +2107,87 @@ void ternary_pq2_gemv_smem_rows_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-} // namespace ninfer::ops::detail
+
+// PTQ1 GEMV on the reference T2 schedule (src/ops/linear/t2/t2_rowsplit_gemv.cuh:75-90):
+// RowsPerCta rows per CTA, one warp per row, group tiles of 8 so many independent code and
+// activation loads are outstanding before any decode retires. Lane ownership follows the stored
+// byte layout exactly (ternary_rowsplit_storage.cuh:90-97) instead of the four-column mapping:
+//   lane 0..15   owns codes byte b = lane,        columns b + 16k,      k = 0..4
+//   lane 16..23  owns codes byte b = 16 + (lane-16), columns 80 + 8k + m
+//   lane 24..25  owns one high byte,              columns 120 + 4h + j (2-bit fields)
+__global__ void ternary_ptq1_gemv_rows_kernel(const __nv_bfloat16* __restrict__ x,
+                                              const std::uint8_t* __restrict__ codes,
+                                              const std::uint8_t* __restrict__ high,
+                                              const std::uint8_t* __restrict__ scales,
+                                              __nv_bfloat16* __restrict__ out,
+                                              std::int32_t rows, std::int32_t groups_per_row) {
+    constexpr int kRowsPerCta = 8;
+    constexpr int kGroupTile  = 8;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int cta_warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row      = static_cast<int>(blockIdx.x) * kRowsPerCta + cta_warp;
+    if (row >= rows) { return; }
+
+    int col0   = 0;
+    int stride = 0;
+    int count  = 0;
+    if (lane < 16) {
+        col0 = lane; stride = 16; count = 5;
+    } else if (lane < 24) {
+        col0 = 80 + (lane - 16); stride = 8; count = 5;
+    } else if (lane < 26) {
+        col0 = 120 + (lane - 24) * 4; stride = 1; count = 4;
+    }
+    const bool high_plane   = lane >= 24;
+    const int byte_index    = high_plane ? (lane - 24) : lane;
+    const int stride_bytes  = high_plane ? kPtq1HighBytesPerGroup : kPtq1CodeBytesPerGroup;
+    const std::uint8_t* plane_row =
+        (high_plane ? high : codes) + static_cast<std::int64_t>(row) * groups_per_row * stride_bytes;
+    const std::uint8_t* scale_row =
+        scales + static_cast<std::int64_t>(row) * groups_per_row * kGemvScaleBytesPerGroup;
+    static const unsigned kPow3[5] = {1u, 3u, 9u, 27u, 81u};
+
+    float accumulator = 0.0f;
+    for (int g = 0; g < groups_per_row; g += kGroupTile) {
+        const int tile = (g + kGroupTile <= groups_per_row) ? kGroupTile : (groups_per_row - g);
+        std::uint8_t raw[kGroupTile];
+        float xs[kGroupTile][5];
+#pragma unroll
+        for (int t = 0; t < kGroupTile; ++t) {
+            if (t < tile && count > 0) {
+                raw[t] = plane_row[static_cast<std::int64_t>(g + t) * stride_bytes + byte_index];
+                const std::int32_t base = (g + t) * kGemvGroupK + col0;
+#pragma unroll
+                for (int k = 0; k < 5; ++k) {
+                    xs[t][k] = (k < count) ? __bfloat162float(x[base + k * stride]) : 0.0f;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kGroupTile; ++t) {
+            if (t < tile && count > 0) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 5; ++k) {
+                    if (k < count) {
+                        float v;
+                        if (high_plane) {
+                            v = static_cast<float>(static_cast<int>((raw[t] >> (2 * k)) & 3u) - 1);
+                        } else {
+                            const unsigned q = (static_cast<unsigned>(raw[t]) * kPow3[k]) & 0xFFu;
+                            v = static_cast<float>(static_cast<int>((q * 3u) >> 8) - 1);
+                        }
+                        dot = fmaf(v, xs[t][k], dot);
+                    }
+                }
+                accumulator = fmaf(gemv_scale(scale_row + (g + t) * kGemvScaleBytesPerGroup), dot,
+                                   accumulator);
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        accumulator += __shfl_down_sync(0xffffffffu, accumulator, offset);
+    }
+    if (lane == 0) { out[row] = __float2bfloat16_rn(accumulator); }
+}} // namespace ninfer::ops::detail
 

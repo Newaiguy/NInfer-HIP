@@ -420,6 +420,42 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                      WorkspaceArena& workspace, cudaStream_t stream) {
     validate_policy(policy);
 
+    // AMD port: a folded ternary parent has no fused conv schedule, so it always composes through
+    // the materialized snapshot path (projection into scratch, then the snapshot convolution).
+    if (weight.qtype == QType::PTQ1_0_G128 || weight.qtype == QType::PQ2_0_G128 ||
+        weight.qtype == QType::T2_G128_FP16) {
+        constexpr std::int32_t kHidden     = 5120;
+        constexpr std::int32_t kQueryRows  = 2048;
+        constexpr std::int32_t kKeyRows    = 2048;
+        constexpr std::int32_t kValueRows  = 6144;
+        constexpr std::int32_t kZRows      = 6144;
+        constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
+        constexpr std::int32_t kParentRows = kChannels + kZRows;
+        const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
+        if (weight.n != kParentRows || weight.k != kHidden) {
+            throw std::invalid_argument(
+                "gdn_input_proj_conv_snapshot: unsupported ternary weight shape");
+        }
+        require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
+                                  snapshot_base_slots, kChannels, geometry);
+        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
+                            "gdn_input_proj_conv_snapshot", "query");
+        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
+                            "gdn_input_proj_conv_snapshot", "key");
+        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
+                            "gdn_input_proj_conv_snapshot", "value");
+        require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
+                            "gdn_input_proj_conv_snapshot", "z");
+        compose_batched_snapshot(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                                 snapshot_base_slots, query, key, value, z, kQueryRows, kKeyRows,
+                                 kValueRows, geometry, workspace, stream,
+                                 [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                                     gdn_input_proj(x_flat, weight, projected, z_flat, policy,
+                                                    workspace, stream);
+                                 });
+        return;
+    }
+
     if (weight.qtype == QType::NVFP4) {
         constexpr std::int32_t kHidden     = 5120;
         constexpr std::int32_t kQueryRows  = 2048;
@@ -853,11 +889,47 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
             {input_rows, 8192, 4096, parent_rows, input_rows, max_tokens});
         return 0;
     }
+    // Bonsai 2.5 ternary: the folded basis is already baked into the row-split weights, so the
+    // single-parent path needs no rotation scratch (the split-parent path above sizes its own).
+    if ((parent_qtype == QType::PTQ1_0_G128 || parent_qtype == QType::PQ2_0_G128 ||
+         parent_qtype == QType::T2_G128_FP16) &&
+        parent_rows == 16384 && input_rows == 5120) {
+        return 0;
+    }
     throw std::invalid_argument("gdn_input_proj workspace: unsupported parent profile");
 }
 
 void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
                     LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
+    // AMD port: one folded ternary parent carries [qk | value | z] rows; slice it into the same
+    // two views the split-parent entry point expects and reuse that launch.
+    if (is_ternary_parent(query_key_value_z_weight.qtype)) {
+        constexpr std::int32_t kHidden     = 5120;
+        constexpr std::int32_t kQkRows     = 4096;
+        constexpr std::int32_t kValueRows  = 6144;
+        constexpr std::int32_t kZRows      = 6144;
+        constexpr std::int32_t kQkvRows    = kQkRows + kValueRows;
+        constexpr std::int32_t kParentRows = kValueRows + kZRows;
+        const std::int32_t cols            = x.ne[1];
+        if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
+        require_matrix(x, kHidden, cols, "x");
+        require_matrix(qkv, kQkvRows, cols, "qkv");
+        require_matrix(z, kZRows, cols, "z");
+        if (query_key_value_z_weight.n != kQkRows + kParentRows ||
+            query_key_value_z_weight.k != kHidden) {
+            throw std::invalid_argument(
+                "gdn_input_proj: ternary single parent has the wrong shape");
+        }
+        (void)policy;
+        auto scope              = workspace.scope();
+        const Weight qk_weight  = detail::ternary_row_view(query_key_value_z_weight, 0, kQkRows);
+        const Weight value_z    = detail::ternary_row_view(query_key_value_z_weight, kQkRows,
+                                                           kParentRows);
+        const Tensor activation = detail::folded_activation(x, qk_weight, workspace, stream);
+        launch_ternary_split(activation, qk_weight, value_z, qkv, z, kQkRows, kValueRows, kZRows,
+                             stream);
+        return;
+    }
     dispatch_single_parent(x, query_key_value_z_weight, qkv, z, policy, &workspace, stream);
 }
 
@@ -923,6 +995,17 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         input_rows == detail::Fp8N16384K5120::kInputRows) {
         return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, min_width,
                                                                  max_width);
+    }
+    // Bonsai 2.5: folded ternary parents skip the fused conv schedule, so the snapshot needs the
+    // projected workspace plus the rotation buffer — the same reservation as the plain conv path.
+    if ((parent_qtype == QType::PTQ1_0_G128 || parent_qtype == QType::PQ2_0_G128 ||
+         parent_qtype == QType::T2_G128_FP16) &&
+        parent_rows == detail::Nvfp4N16384K5120::kOutputRows &&
+        input_rows == detail::Nvfp4N16384K5120::kInputRows) {
+        WorkspaceLayoutBuilder layout;
+        (void)allocate_projected_workspace(layout, parent_rows, max_width);
+        return layout.peak_bytes(1) +
+               detail::ternary_rotation_workspace_bytes(kFoldedGdnHidden, batch_size * max_width);
     }
     if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
         input_rows != detail::Nvfp4N16384K5120::kInputRows) {

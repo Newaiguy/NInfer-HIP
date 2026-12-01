@@ -19,18 +19,30 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     // (the two are the same shape, so the shape alone cannot distinguish them).
     ops::detail::ScopedTernaryVerifyMode verify_mode;
     LARGE_INTEGER tv0 = {}, tv1 = {}, tv2 = {}, tv3 = {}, tv4 = {};
+    // AMD port: device-synchronised stage marks. Without the sync each mark only times the
+    // host-side kernel launch, so run_layers/accept/select/scatter looked like noise.
+    static const bool verify_prof = [] {
+        const char* e = std::getenv("NINFER_PROFILE_DECODE");
+        return e != nullptr && e[0] == '1';
+    }();
+    auto syncp = [&] {
+        if (verify_prof) { (void)cudaStreamSynchronize(execution.device.stream); }
+    };
     QueryPerformanceCounter(&tv0);
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
                                  envelope, frame.target_hidden, frame.target_logits,
                                  frame.target_tokens, *frame.feature_sink);
-    QueryPerformanceCounter(&tv1);
+        syncp();
+        QueryPerformanceCounter(&tv1);
     } else {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
                                  envelope, frame.target_hidden, frame.target_logits,
                                  frame.target_tokens);
+        syncp();
+        QueryPerformanceCounter(&tv1);
     }
     // TEMP: dump drafts vs target tokens (MTP verify all-reject diagnosis).
     if (std::getenv("NINFER_MTP_DUMP") != nullptr && std::getenv("NINFER_MTP_DUMP")[0] == '1') {
@@ -68,12 +80,15 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
             dimension(execution.parameters.model.resources().public_token_count), frame.sampling,
             execution.work, execution.device.stream);
     }
+    syncp();
     QueryPerformanceCounter(&tv2);
     ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
                                             frame.selected_hidden, execution.device.stream);
+    syncp();
     QueryPerformanceCounter(&tv3);
     ops::scatter(frame.selected_hidden, frame.state_destination_slots, continuation_hidden_store,
                  execution.device.stream);
+    syncp();
     QueryPerformanceCounter(&tv4);
     {
         static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
