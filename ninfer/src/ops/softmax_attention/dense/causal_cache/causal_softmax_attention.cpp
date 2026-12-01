@@ -434,11 +434,12 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
                 // AMD port (gfx1201): the shared int4 WMMA prompt kernel reads K as packed
                 // nibbles, which is wrong for the expanded int8 key codes, so widths > 8 stay
                 // on chunked small-T (the tested path). prompt.cu now carries an
-                // int8-K/int4-V WMMA twin (KInt8Bf16 + VInt4); enable it per-run with
-                // NINFER_RK8V4_PROMPT=1 to A/B the O(n) prefill.
+                // int8-K/int4-V WMMA twin (KInt8Bf16 + VInt4). It is the default now that
+                // rk8v4 is the windowed-KV default path (chunked small-T prefills at ~120
+                // t/s vs ~920 t/s here). Set NINFER_RK8V4_PROMPT=0 to A/B the chunked path.
                 static const bool rk8v4_prompt = [] {
                     const char* e = std::getenv("NINFER_RK8V4_PROMPT");
-                    return e != nullptr && e[0] == '1';
+                    return e == nullptr || e[0] != '0';
                 }();
                 if (width > 8 && !rk8v4_prompt) { return CausalAttentionRoute::ChunkedSmallT; }
                 break;
@@ -489,13 +490,18 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
         const char* e = std::getenv("NINFER_INT4_PROMPT_WMMA");
         return e == nullptr || e[0] != '0';
     }();
+    static const bool rk8v4_prompt_list = [] {
+        const char* e = std::getenv("NINFER_RK8V4_PROMPT");
+        return e == nullptr || e[0] != '0';
+    }();
     static const bool bf16_chunk_probe = [] {
         const char* e = std::getenv("NINFER_ATTN_BF16_CHUNK_PROBE");
         return e != nullptr && e[0] == '1';
     }();
     if ((storage == KvCacheStorage::BFloat16 && !bf16_chunk_probe) || storage == KvCacheStorage::Fp16 ||
         storage == KvCacheStorage::Q4_0 || storage == KvCacheStorage::Int8Group64 ||
-        (storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 && int4_prompt_wmma_list)) {
+        (storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 && int4_prompt_wmma_list) ||
+        (storage == KvCacheStorage::RotatedInt8KeyInt4ValueE8 && rk8v4_prompt_list)) {
         return CausalAttentionRoute::Prompt;
     }
     return CausalAttentionRoute::ChunkedSmallT;

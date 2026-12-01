@@ -163,7 +163,7 @@ __device__ __forceinline__ void causal_prompt_wmma_stage_vt(
     for (int chunk = tid; chunk < Bc * VecPerRow; chunk += threads) {
         const int key_l = chunk >> 5;        // / VecPerRow (32)
         const int d     = (chunk & 31) << 3; // (chunk % 32) * 8
-        if constexpr (KInt8) {
+        if constexpr (KInt8 && !VInt4) {
             // int8 G64 V: 8 code bytes + one G64 scale -> bf16 Vt tile.
             const int key = k0 + key_l;
             if (key <= max_query_abs) {
@@ -508,6 +508,18 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
         }
 #pragma unroll 2
         for (int ki = 0; ki < QKKs; ++ki) {
+            // KInt8 direct contract: the native s8 WMMA returns the s32 dot per C slot, so
+            // the G64 Q scale must be applied per SLOT ROW (slot i is q row ps_row_base + i),
+            // not per A lane (q_row). Hoisted out of the nt loop: one smem read per slot.
+            float qsf_slot[8];
+            if constexpr (KInt8 && !KInt8Bf16) {
+                const int grp = (ki * 16) >> 6;  // 16-dim window never crosses a G64 group
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    qsf_slot[i] = __half2float(q_scale[(ps_row_base + i) * kKVCacheInt8Groups +
+                                                       grp]);
+                }
+            }
             // KInt4 reads its slice from the fully staged K tile (see the kb loop head).
             // A = Q: one 16B global load (token-major, d contiguous). For the fp16
             // WMMA the 8 bf16 halves are converted to fp16 in registers. KInt8 uses
@@ -680,17 +692,14 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                 }
                 if constexpr (KInt8 && !KInt8Bf16) {
 #ifdef NINFER_HW_WMMMA
-                    // Native int8 QK: integer s32 dot product on the WMMA, then scale
-                    // by qs*ks. The G64 group is d0>>6 (64 dims), invariant across the
-                    // 8-code window, so one scale pair per (ki, key) applies to all 8
-                    // D slots.
+                    // Native int8 QK: integer s32 dot product on the WMMA, then scale by
+                    // qs(slot row) * ks(key). The G64 group d0>>6 is invariant across the
+                    // 8-code window, so one K scale per (ki, key) covers all 8 D slots; the
+                    // Q scale comes from qsf_slot[] (one per slot row, hoisted per ki).
                     const int d0 = ki * 16 + d_half;
-                    const float qsf = __half2float(
-                        q_scale[q_row * kKVCacheInt8Groups + (d0 >> 6)]);
                     const float ksf = __half2float(cache_k_scale[
                         kv_cache_int8_quant_scale_index<Geometry>(key_page, kv_head, d0 >> 6,
                                                                   page_off)]);
-                    const float qk_scale = qsf * ksf;
                     const mma_hw_i32x2 av = {static_cast<int>(a_code[0]),
                                              static_cast<int>(a_code[1])};
                     const mma_hw_i32x2 bv = {static_cast<int>(b_code[0]),
@@ -700,7 +709,8 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                     // Hardware D layout: di[i] = score slot i (row i + 8*(L>=16)).
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        score[nt][i] = __fmaf_rn(qk_scale, static_cast<float>(di[i]), score[nt][i]);
+                        score[nt][i] = __fmaf_rn(qsf_slot[i] * ksf, static_cast<float>(di[i]),
+                                                 score[nt][i]);
                     }
 #else
                     wmma16(score[nt], aw, bw, score[nt]);

@@ -558,3 +558,45 @@ A=dot(k+128,q+128), B=dot(k+128,ones), qb[r]=-128*sum(q), sum(k*q)=A-128B+qb��
 
 �����ӣ�full_rebuild �� .cpp ��Ա���� "<rel>.cpp.obj"������ .o������ .o ��������ɳ�Ա�ұ�����������ѡ�У��Ķ�����Ч������ unsupported paged KV-cache storage geometry����
 ���ӣ�D:/ninfer-hip-migrate/HANDOFF_20261130_rk8v4.md��
+
+---
+
+## 2026-12-01 rk8v4 预填：K int8 WMMA 直算（默认开启） + 窗口 kvmem 默认路径
+
+背景：rk8v4（RotatedInt8KeyInt4ValueE8）已定为窗口 kvmem 的默认路径（新增
+ninfer/include/ninfer/kv_window_defaults.h，serve_options.cpp 里在 kv 未显式指定、
+kv_cache 仍为 BFloat16、且 NINFER_RESIDENT_TOKENS>0 且 window<max_context 时改成 rk8v4；
+验证 --ctx 16384 --resident-tokens 8192 无 --kv → kv_payload=227383296，prefill 913.6 /
+decode 51.0，IDS 40/40 与 rk4v4_ref_r1.log 逐位一致）。但预填一直是 bf16-staging 双胞胎
+（KInt8Bf16=true：先把 int8 K 反量化成 bf16 再打 bf16 WMMA），32K 647 t/s，而 rk4v4 717、
+bf16 806，惩罚随可见 key 单调放大（8K −3.7% / 32K −10.5% / 94K −17.6%）。
+
+根因（决定性）：int8 直算分支本身没坏，坏的是尺度——代码把 Q 的 G64 尺度按 A 车道行
+q_scale[q_row] 乘到该车道的 8 个 C 槽上，而 mma 的 8 个 C 槽属于 8 个不同行
+（warp*16 + i + 8*(lane>=16)，见 prompt_bf16_wmma.cuh:404-409），7/8 的槽拿到错行尺度，
+输出即乱码（83 token 短探针 build/_short_probe.txt 即可复现）。
+修法（prompt_bf16_wmma.cuh ki 循环头）：每 ki 提升 float qsf_slot[8]，grp=(ki*16)>>6
+（16 维窗不跨 64 组），qsf_slot[i]=q_scale[(ps_row_base+i)*kKVCacheInt8Groups+grp]；
+槽更新改为 score[nt][i]=__fmaf_rn(qsf_slot[i]*ksf, di[i], score[nt][i])。码面 :519-541（A）、
+:597-609（B）、:699 mma_s8_hw_direct（mma.cuh:416-420，gfx12 wmma iu8）。
+
+实测（build/infer_mini_rk8v4i.exe，220378112 B，SHA256 2016477CBFC20A9C40D81F108026E2
+023593B3F5E5ABD1B5F3656111FD09DEA3，库 470 成员；同一二进制用 env 切换 NINFER_RK8V4_INT8）：
+- 8K（tasks_8000tok.txt，ctx 16384，max-new 48）：staging 923.9 / 直算 920.1–924.6（打平），
+  IDS 40/40 与 rk4v4_ref_r1.log 一致。
+- 32K（tasks_ab_32k.txt，ctx 40960）：staging 647.4 / 直算 678.6（+4.8%），24/24 一致；
+  同 prompt 对照 bf16 806–816、rk4v4 717–722。
+- 94K（tasks_ab_94k.txt，ctx 98304）：rk4v4 431.3 / staging 354.0 / 直算 384.8（较 staging +8.7%），
+  24/24 三路一致——旧注释「native s8 corrupts long-context prefill」未复现，原因是上面的尺度 bug。
+接受率（用户猜测 bf16 更高，证伪）：24K 16 轮 bf16 1.06 / rk4v4 1.25 / rk8v4 1.06；8K bf16 1.06
+= rk4v4。样本仅 16 轮（波动 1.06–1.31），结论只能写到「bf16 不比 rk4v4 高」。
+
+结论与门槛：直算已达 rk4v4 预填的 94.6%（32K）/ 89%（94K），剩余差距对应 K 的 2× 字节
+（int8 1B/维 vs nibble 0.5B/维），不是指令数——再往上只能改位宽（属产品决策）。故默认开启，
+NINFER_RK8V4_INT8=0 回退到 bf16-staging 孪生。decode 不受影响（仍走 int8 dot4 快路）。
+
+文件：prompt_bf16_wmma.cuh（qsf_slot 逐槽尺度）、prompt.cu（rk8v4 分支默认
+<Geometry,Metadata,false,false,true,false,false,true>）、causal_softmax_attention.cpp
+（rk8v4 prompt 路由默认开，NINFER_RK8V4_PROMPT=0 回退）、kv_window_defaults.h（新）、
+serve_options.cpp、cli_engine_flags.h、publish/ninfer-hip/harness/mini_main.cpp（publish/ 被 gitignore）。
+构建：build/_build_rk8v4_int8.py、build/_build_windowkv.py、build/_build_rk8v4_default.py。

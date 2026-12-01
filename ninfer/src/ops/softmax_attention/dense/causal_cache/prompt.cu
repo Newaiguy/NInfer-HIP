@@ -188,6 +188,30 @@ void causal_attention_prompt_attention_launch_for(const Tensor& q, const Tensor&
         auto* v_scale = cache.v_scale_pages.data != nullptr
                             ? static_cast<const __half*>(cache.v_scale_pages.data)
                             : nullptr;
+        // AMD port (gfx1201): KInt8Bf16 dequantizes every int8 K code to bf16 before the
+        // bf16 WMMA; measured at 32K prefill that staging costs 27% versus a no-dequant
+        // bf16 KV tile (806 t/s), so try the native int8 WMMA contract instead
+        // (KInt8Bf16=false: rotated int8 Q codes x raw int8 K codes, G64 scale applied to
+        // the s32 accumulator). Default on: measured token-identical to the dequant twin at
+        // 8K/32K/94K and faster there (32K 678 vs 647 t/s, 94K 385 vs 354). The earlier
+        // Int8Group64 report of s8-WMMA long-context corruption traced to the per-lane Q
+        // scale (see qsf_slot in prompt_bf16_wmma.cuh), which is now applied per C-slot row.
+        // NINFER_RK8V4_INT8=0 falls back to the bf16-staging twin.
+        static const bool rk8v4_int8 = [] {
+            const char* e = std::getenv("NINFER_RK8V4_INT8");
+            return e == nullptr || e[0] != '0';
+        }();
+        if (rk8v4_int8) {
+            causal_attention_prompt_bf16_wmma_kernel<Geometry, Metadata, false, false, true,
+                                                     false, false, true>
+                <<<attention_grid, kCausalPromptThreads, kCausalPromptWmmaInt8SmemBytes,
+                   stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const __nv_bfloat16*>(cache_k.data),
+                    static_cast<const __half*>(cache_v.data), k_scale, v_scale, metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), tokens);
+        } else {
         causal_attention_prompt_bf16_wmma_kernel<Geometry, Metadata, false, false, true, false,
                                                  true, true>
             <<<attention_grid, kCausalPromptThreads, kCausalPromptWmmaInt8SmemBytes, stream>>>(
@@ -196,6 +220,7 @@ void causal_attention_prompt_attention_launch_for(const Tensor& q, const Tensor&
                 static_cast<const __half*>(cache_v.data), k_scale, v_scale, metadata,
                 static_cast<const std::int32_t*>(positions.data), scale,
                 static_cast<__nv_bfloat16*>(out.data), tokens);
+        }
         cudaError_t rk8err = cudaGetLastError();
         if (rk8err != cudaSuccess) {
             std::fprintf(stderr, "[rk8v4-prompt-launch-fail] tokens=%d err=%s\n", tokens,

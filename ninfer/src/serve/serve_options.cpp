@@ -1,4 +1,5 @@
 #include "serve/serve_options.h"
+#include "ninfer/kv_window_defaults.h"
 #include "product/speculative_options.h"
 
 #include <cerrno>
@@ -133,6 +134,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     bool default_max_tokens_explicit = false;
     bool kv_capacity_explicit        = false;
+    bool kv_dtype_explicit           = false;
     bool context_capacity_explicit   = false;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
@@ -264,6 +266,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+            kv_dtype_explicit = true;
         } else if (arg == "--spec") {
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
@@ -361,6 +364,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
+    // kvmem port: windowed (NINFER_RESIDENT_TOKENS) sessions default to rk8v4 unless the operator
+    // named a storage; see default_resident_window_kv_storage in ninfer/kv_window_defaults.h.
+    default_resident_window_kv_storage(options, kv_dtype_explicit);
     product::validate_speculative_cli_options(options.speculative);
     if (default_max_tokens_explicit) {
         if (options.default_max_tokens <= 0) {

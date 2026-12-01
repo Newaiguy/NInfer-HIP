@@ -20,6 +20,7 @@
 #ifndef NINFER_CLI_ENGINE_FLAGS_H
 #define NINFER_CLI_ENGINE_FLAGS_H
 
+#include "ninfer/kv_window_defaults.h"
 #include "ninfer/types.h"
 // Draft-depth ceiling is an engine invariant; both front doors already compile with ninfer/src
 // on the include path, so reuse the single definition instead of duplicating the number.
