@@ -8,10 +8,12 @@ NInfer-HIP 0.1.6
 源码基线    : 分支 opt/vec-txn
               4db10f5 snapshot: rk8v4 / fp8 / PTQ1 working tree
               c986ce4 perf(rk8v4): int8 K prompt WMMA direct + window kvmem default
-引擎        : build/infer_mini_rk8v4i.exe
-  size      : 220,378,112 B
-  sha256    : 2016477CBFC20A9C40D81F108026E202359B3F5E5ABD1B5F3656111FD09DEA3
-  构建      : ROCm 7.2 + clang/hipcc，build_nordc/ninfer_hip.lib 470 成员
+              794f1d3 perf(prompt): V staging bank-conflict fix (+6.1/+15.9/+24.7%)
+              92b1b4d perf(prompt): QK KInt8 page-table hoist + 8B K-code read
+引擎        : build/infer_mini_qk3.exe
+  size      : 220,390,400 B
+  sha256    : 407B4A94331307CF4A6A00ED1A29573DD9D3CF01713658ECB1E06824E24BC6EB
+  构建      : ROCm 7.2 + clang/hipcc，build_nordc/ninfer_hip.lib 462 成员
 生产参照    : _prod_013r2（0.1.3r2，r14 配置）仍为本机生产；0.1.6 未发布
 
 本版内容（相对 0.1.3r2）
@@ -19,10 +21,35 @@ NInfer-HIP 0.1.6
     --resident-tokens 且窗口 < max_context 时自动启用（ninfer/include/ninfer/
     kv_window_defaults.h）。kv_payload 227,383,296 B @ctx16384/resident8192。
   2 rk8v4 预填改用 int8 K WMMA 直算（Q 的 G64 尺度按 C 槽行逐槽施加），相对 bf16
-    暂存双胞胎：8K 924.6（+0.1%）/ 32K 678.6（+4.8%）/ 94K 384.8（+8.7%）。
-  3 decode：rk8v4 走 int8 dot4 快路（与 rk4v4-e8 同档，无额外收益）；rk4v4-e8 仍是
+    暂存双胞胎：8K +0.1% / 32K +4.8% / 94K +8.7%（678.6 / 384.8 t/s 当期口径）。
+  3 V 暂存 bank 冲突修复（stage_vt lane=key 映射）：8K 926.2→982.9（+6.1%）、
+    32K 674.8→781.9（+15.9%）、94K 383.9→478.6（+24.7%），token 逐位不变。
+  4 QK 段 KInt8 分支 hoist 页表探测（64→4 次/tile）+ K 码 8B 单次读：32K +1.2%、
+    94K +1.1~1.8%、8K 持平。
+  5 三档实测（本二进制，--kv rk8v4 --spec mtp --draft-tokens 2）：
+    8K  prefill 979.3 / decode 55.13
+    32K prefill 784.0 / decode 45.46
+    94K prefill 484.8 / decode 30.13
+  6 decode：rk8v4 走 int8 dot4 快路（与 rk4v4-e8 同档，无额外收益）；rk4v4-e8 仍是
     逐位参照配置。
-  4 正确性门：8K 40/40、32K 24/24、94K 24/24 token 与 rk4v4 参照逐位一致；128K 档位
-    未测（rk8v4 的 kv_payload 在 131072 ctx 下装不进本机预算）。
+  7 正确性门：8K 40/40、32K 24/24、94K 24/24 token 与 rk4v4 参照逐位一致。
+  8 不开窗口时的容量上限（本机 17 GB，权重 11.755 GB）：rk8v4 最大 --ctx = 124,032
+    token（kv_payload 3,238,723,584 B，runtime 3,808,842,496 B，slack 1.16 MB）；
+    124,160 起报 requested reservation 3,815,527,168 > available 3,813,343,232。
+    kv 每 token 26,112 B（122,880 ctx 实测 kv_payload=3,208,642,560 B）。
+  9 MTP 列数推荐 --draft-tokens 2（三档扫描，图为关闭时同二进制 A/B）：
+    8K   d1 52.04 / d2 52.82 / d3 49.40 / d4 45.44 / d5 45.16
+    32K  d1 39.58 / d2 43.68 / d3 42.18 / d4 36.46 / d5 35.68
+    94K  d1 27.31 / d2 28.34 / d3 26.34 / d4 21.87 / d5 20.92
+    接受 token/轮：8K 0.94/1.12/1.25/1.25/1.25；32K 0.88/1.31/1.38/1.38/1.75；
+    94K 0.88/1.31/1.38/1.38/1.75。即列数再大只提高单轮接受数，轮时增长更快。
+
+否决记录（本版实测，勿重复尝试）
+  - K tile staging smem（32K 730.3，-6%）
+  - ki 配对 16B 读 + __shfl_xor_sync（hipErrorLaunchFailure）
+  - ki 循环全展开（32K 374.3，-53%，VGPR/spill 爆）
+  - PV 换 int8/fp8 直算（上限仅 +3.5%/32K、+2.3%/8K）
+  - MMQ / int8-WMMA verify 投影（同轮 A/B：t=3 331 vs 416 GB/s 矩阵更慢）
+  - few-query 共享 KV、splits 32→64、unroll8、6 行 group CTA、PTQ1、KV fp8/int8 硬件直出
 
 发布        : 未授权。发布（含 GitHub release、publish/ninfer-hip 打包）需用户单独批准。
