@@ -517,6 +517,21 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
             for (int i = 0; i < 8; ++i) { score[nt][i] = 0.0f; }
         }
 #ifndef NINFER_PROBE_SKIP_QK
+        // Per-key-tile K addressing, hoisted out of the ki loop. A key's physical page, page
+        // offset and row base depend only on the key index -- never on the ki (d) slice -- so
+        // resolve them once per nt instead of once per (ki, nt): 4 block-table probes per tile
+        // instead of 64, and the 64-bit page arithmetic runs 4 times instead of 64.
+        std::int64_t krow[QKNt];
+        int k_page[QKNt];
+        if constexpr (KInt8 && !KInt8Bf16) {
+#pragma unroll
+            for (int nt = 0; nt < QKNt; ++nt) {
+                const int key_l = k0 + nt * 16 + (lane & 15);
+                k_page[nt]   = block_table[key_l >> kPagedKVPageShift];
+                krow[nt]     = paged_kv_element_offset<kKVCacheInt8HeadDim, Geometry::KVHeads>(
+                    k_page[nt], kv_head, key_l & kPagedKVPageMask, 0);
+            }
+        }
 #pragma unroll 2
         for (int ki = 0; ki < QKKs; ++ki) {
             // KInt8 direct contract: the native s8 WMMA returns the s32 dot per C slot, so
@@ -623,13 +638,14 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                     // [d0, d0+8) are contiguous (d-major), already in the gfx12 i8 B
                     // layout: lane L<16 = k row L, n0..7; lane L>=16 = k row L-16,
                     // n8..15. Read raw, integer-contract on the WMMA.
-                    const int d0 = ki * 16 + d_half;
-                    const std::int64_t code_off = kv_cache_int8_quant_code_index<Geometry>(
-                        key_page, kv_head, d0, page_off);
                     const std::int8_t* kp =
-                        reinterpret_cast<const std::int8_t*>(cache_k) + code_off;
-                    b_code[0] = *reinterpret_cast<const unsigned*>(kp);
-                    b_code[1] = *reinterpret_cast<const unsigned*>(kp + 4);
+                        reinterpret_cast<const std::int8_t*>(cache_k) + krow[nt] +
+                        ki * 16 + d_half;
+                    // One 8B load instead of two 4B loads: the 8 codes of dims [d0, d0+8)
+                    // are contiguous (d-major) and 8B aligned (d0 % 8 == 0).
+                    const uint2 kq = *reinterpret_cast<const uint2*>(kp);
+                    b_code[0]      = kq.x;
+                    b_code[1]      = kq.y;
 #else
                     const int d0 = ki * 16 + d_half;
                     const std::int64_t code_off = kv_cache_int8_quant_code_index<Geometry>(
@@ -709,8 +725,9 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                     // Q scale comes from qsf_slot[] (one per slot row, hoisted per ki).
                     const int d0 = ki * 16 + d_half;
                     const float ksf = __half2float(cache_k_scale[
-                        kv_cache_int8_quant_scale_index<Geometry>(key_page, kv_head, d0 >> 6,
-                                                                  page_off)]);
+                        kv_cache_int8_quant_scale_index<Geometry>(
+                            k_page[nt], kv_head, d0 >> 6,
+                            (k0 + nt * 16 + (lane & 15)) & kPagedKVPageMask)]);
                     const mma_hw_i32x2 av = {static_cast<int>(a_code[0]),
                                              static_cast<int>(a_code[1])};
                     const mma_hw_i32x2 bv = {static_cast<int>(b_code[0]),
@@ -735,7 +752,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
         }
 #endif  // NINFER_PROBE_SKIP_QK
 
-        // ---- KInt4: QK is done with the K tile, stage V over it for PV -------------
+        // ---- K tile done: stage V over it for PV ----------------------------------
         if constexpr (KInt4) {
             __syncthreads();
             causal_prompt_wmma_stage_vt<Geometry, KFp16, KQ4, KInt8, KInt4, VInt4>(
