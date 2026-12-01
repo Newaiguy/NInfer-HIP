@@ -14,6 +14,11 @@ NInfer-HIP 0.1.6
   size      : 220,390,400 B
   sha256    : 407B4A94331307CF4A6A00ED1A29573DD9D3CF01713658ECB1E06824E24BC6EB
   构建      : ROCm 7.2 + clang/hipcc，build_nordc/ninfer_hip.lib 462 成员
+服务端      : build/infer_serve_qk3.exe（apps/serve_mini，同一 ninfer_hip.lib）
+  size      : 220,718,592 B
+  sha256    : 310953CB10FEF1DCED5773C7A9BF072BBC675A7A9AD4E2B05E8C00E9F789E98D
+  说明      : 窗口 kvmem 默认规则（NINFER_RESIDENT_TOKENS + 未显式 --kv → rk8v4）已同时接进
+              serve_mini；API 请求走同一引擎，逐请求参数不改变 KV 格式/MTP 列数（启动参数决定）。
 生产参照    : _prod_013r2（0.1.3r2，r14 配置）仍为本机生产；0.1.6 未发布
 
 本版内容（相对 0.1.3r2）

@@ -9,6 +9,7 @@
 
 #include "ninfer/engine.h"
 #include "ninfer/cli_engine_flags.h"
+#include "ninfer/kv_window_defaults.h"
 
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
     bool lazy_vision              = false;
     // Context-cache (stable-prefix reuse) host budget in MiB. -1 keeps the engine default.
     long cache_mib                = -1;
+    bool kv_explicit              = false;
     std::optional<ReasoningEffort> default_effort = ReasoningEffort::Medium;  // default tier: medium
 
     try {
@@ -374,6 +376,10 @@ int main(int argc, char** argv) {
         } else if (argument == "--effort") {
             default_effort = parse_effort_name(next());
             default_think  = (*default_effort != ReasoningEffort::None);
+        } else if (argument == "--kv" || argument == "--kv-dtype") {
+            // Engine-level flags go through the shared layer (same meaning as the CLI).
+            static_cast<void>(cli::apply_engine_flag(argument, next(), options));
+            kv_explicit = true;
         } else if (cli::engine_flag_requires_value(argument)) {
             // Engine-level flags go through the shared layer: the CLI and both servers must give the
             // same flag the same meaning (a hand-rolled --kv used to only export an unread variable).
@@ -390,6 +396,10 @@ int main(int argc, char** argv) {
                      flags.data());
         return 2;
     }
+
+    // Windowed KV memory ("kvmem" port) defaults to rk8v4 unless the operator named a storage;
+    // the CLI harness has the same rule, so both front doors agree. See kv_window_defaults.h.
+    default_resident_window_kv_storage(options, kv_explicit);
 
     std::fprintf(stderr, "[serve] loading %s\n", options.artifact_path.c_str());
     options.enable_vision = want_vision;
