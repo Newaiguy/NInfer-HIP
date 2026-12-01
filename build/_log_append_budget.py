@@ -1,0 +1,5 @@
+import io
+p=r'D:/ninfer-hip-migrate/OPTIMIZATION-LOG.md'
+data="\n=== 2026-12-01 预填注意力预算探针 + QK 常量提升（实测无效，已回退） ===\n\n分段探针（编译期守卫，默认不定义；全部在 ninfer/src/ops/softmax_attention/dense/causal_cache/prompt_bf16_wmma.cuh）：\n- -DNINFER_PROBE_SKIP_ATTN 跳过整段 kb 循环：32K 781.9 -> 1155.2 t/s（42.04 -> 28.45 ms），注意力合计 13.6 ms（32%）；8K 982.9 -> 1081.6（8.19 -> 7.44 ms），0.75 ms（9%）。\n- -DNINFER_PROBE_SKIP_QK 跳过 QK 段（V 暂存/PV/softmax 保留）：32K 931.6 t/s（35.29 ms）=> QK 6.75 ms（16%），PV 4.3 ms（10%），softmax+其余约 2.5 ms（6%）。\n- 守卫留在源码里供以后复测，定义时不参与编译（零成本）。\n\n尝试并回退：把 block_table 查表、行基址、每 key 4 个 G64 K 尺度提到 ki 循环外（krow_a/ks_a 数组）。\n- 32K 779.0 / 770.9（基线 781.9），8K 966.6（基线 982.9）=> 全面略降约 1.5%，判断为 +24 寄存器带来的压力，已回退（源码与 infer_mini_vtkey.exe 同源）。\n- 含义：QK 段不是被查表/尺度加载限制，而是 s8 WMMA 本身与码字读。\n\n预算结论（32K，总 42.0 ms / 781.9 t/s）：GEMM 28.4 ms（68%，约 62.6 TFLOPS ≈ bf16 峰值 65%）、QK 6.75、PV 4.3、softmax 2.5。\n三块注意力子段均已攻过：V 暂存 bank 冲突（已修，+15.9%）、QK 常量提升（无效）、PV mma 直算（天花板 +3.5%）、few-query 共享 KV / splits / unroll8 / group CTA（均负）。\n=> 本设计（IQ3_S dequant->bf16->cublas）下预填已接近实际上限；再要量级提升只能换权重格式（产品决策）。\n".encode('utf-8')
+with open(p,'ab') as f: f.write(data)
+print('size', __import__('os').path.getsize(p))

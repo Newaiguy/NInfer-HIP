@@ -464,6 +464,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
         __syncthreads();
     }
 
+#ifndef NINFER_PROBE_SKIP_ATTN
     for (int kb = 0; kb < n_block_max; ++kb) {
         const int k0 = kb * Bc;
         physical_page = block_table[kb];
@@ -515,6 +516,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
 #pragma unroll
             for (int i = 0; i < 8; ++i) { score[nt][i] = 0.0f; }
         }
+#ifndef NINFER_PROBE_SKIP_QK
 #pragma unroll 2
         for (int ki = 0; ki < QKKs; ++ki) {
             // KInt8 direct contract: the native s8 WMMA returns the s32 dot per C slot, so
@@ -731,6 +733,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
                 }
             }
         }
+#endif  // NINFER_PROBE_SKIP_QK
 
         // ---- KInt4: QK is done with the K tile, stage V over it for PV -------------
         if constexpr (KInt4) {
@@ -832,6 +835,7 @@ __launch_bounds__(kCausalPromptThreads, 1) __global__
 #endif
         __syncthreads();  // Vt/Ps readers done before the next tile's staging
     }
+#endif  // NINFER_PROBE_SKIP_ATTN
 
     // ---- epilogue: normalize by the running row sum, store token-major ----------
     // l_run is ALREADY the row total: the block loop updates it as
