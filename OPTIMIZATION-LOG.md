@@ -634,3 +634,6 @@ serve_options.cpp、cli_engine_flags.h、publish/ninfer-hip/harness/mini_main.cp
 - 结论条件：gfx1201 / rk8v4 / prompt_bf16_wmma.cuh / Bc=64 / QKKs=16；换 K 缓存布局或 K 维度需重测。
 - 环境：配对读崩溃（hipErrorLaunchFailure）之后，本机 GPU 上下文进入异常状态——此后连未改动的对照二进制 build/infer_mini_restore.exe 在 8K/32K 预填（[prompt-meta] 之后）也挂死，13 token 的小请求仍正常。判定为驱动/上下文需要重启恢复，不能据此把它当源码回归。
 - 教训（磁盘）：D: 剩余 <1 GB 时 llvm-ar rcs 会静默写出截断库（llvm-ar t 在 serve_anthropic_messages_response.cpp.obj 处报 truncated or malformed archive，只列出 427/462 成员），随后链接报 clang: error: linker command failed due to signal。修复：build/_repair_lib2.py 用 build_nordc 的 .o/.obj 按 ninfer_hip.lib.before_minblocks1.bak 的成员名分 40 个一批 ar rcs 重建。每个实验 exe 约 220 MB，用完即删。
+
+- 否决 D：把 ki 循环的 #pragma unroll 2 改成全展开（QKKs=16）—— 8K prefill 733.1（对照 969.0）、32K 374.3（对照 790.6），-53%。该 kernel 本就 256 VGPR 且有 spill，全展开后寄存器压力爆掉。已回退到 unroll 2。
+- 重启后复核（build/infer_mini_qk3.exe 220,390,400 B sha256 407B4A94331307CF4A6A00ED1A29573DD9D3CF01713658ECB1E06824E24BC6EB，库 462 成员）：8K 979.3/55.13、32K 784.0/45.46、94K（tasks_ab_94k.txt prompt=95038）484.8/30.13，三档 token 与参照逐位一致。
